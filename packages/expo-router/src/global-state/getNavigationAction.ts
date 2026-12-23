@@ -1,10 +1,9 @@
 import type { RouteNode } from '../Route';
 import type { ExpoLinkingOptions } from '../getLinkingConfig';
-import { applyRedirects } from '../getRoutesRedirects';
+import { resolveRedirects } from '../getRoutesRedirects';
 import { resolveHrefStringWithSegments } from '../link/href';
 import {
-  INTERNAL_EXPO_ROUTER_IS_PREVIEW_NAVIGATION_PARAM_NAME,
-  INTERNAL_EXPO_ROUTER_NO_ANIMATION_PARAM_NAME,
+  INTERNAL_EXPO_ROUTER_PREVIEW_ID_PARAM_NAME,
   type InternalExpoRouterParams,
 } from '../navigationParams';
 import type { NavigationAction } from '../react-navigation/native';
@@ -17,7 +16,10 @@ import type { LinkToOptions, StoreRedirects } from './types';
 
 export type NavigationResolution =
   | { status: 'action'; action: NavigationAction }
-  | { status: 'invalid'; href: string };
+  | { status: 'external'; href: string }
+  | { status: 'invalid'; href: string }
+  // A mounted navigator rejects the navigation to a blocked route.
+  | { status: 'rejected' };
 
 export type NavigateActionConfig = {
   registry: RouterRegistry;
@@ -33,7 +35,7 @@ export function getNavigateAction(
   type: string | undefined,
   withAnchor: boolean | undefined,
   singular: SingularOptions | undefined,
-  isPreviewNavigation: boolean | undefined,
+  previewKey: string | undefined,
   navigationState: NavigationState
 ): NavigationResolution {
   if (!config.linking || !config.routeNode) {
@@ -41,31 +43,42 @@ export function getNavigateAction(
   }
 
   const routeInfo = getRouteInfoFromState(navigationState);
-  const href = applyRedirects(
+  const href = resolveRedirects(
     resolveHrefStringWithSegments(baseHref, routeInfo, options),
     config.redirects
-  )!;
+  );
+  if (typeof href !== 'string') {
+    return { status: 'external', href: href.externalHref };
+  }
 
   const state = config.linking.getStateFromPath!(href, config.linking.config, routeInfo.segments);
   if (!state || state.routes.length === 0) {
     return { status: 'invalid', href };
   }
 
-  const internalParams: InternalExpoRouterParams = isPreviewNavigation
-    ? {
-        [INTERNAL_EXPO_ROUTER_IS_PREVIEW_NAVIGATION_PARAM_NAME]: true,
-        [INTERNAL_EXPO_ROUTER_NO_ANIMATION_PARAM_NAME]: true,
-      }
-    : {};
+  const internalParams: InternalExpoRouterParams = {
+    ...(options.__internal__previewId !== undefined
+      ? {
+          [INTERNAL_EXPO_ROUTER_PREVIEW_ID_PARAM_NAME]: options.__internal__previewId,
+        }
+      : {}),
+  };
   const action = resolveNavigationDestination({
     targetState: state,
     navigationState,
     routeNode: config.routeNode,
     registry: config.registry,
-    action: { type: type ?? 'NAVIGATE', payload: { singular } },
+    action: {
+      type: type ?? 'NAVIGATE',
+      payload: {
+        singular,
+        __internal__PreviewKey: previewKey,
+        ...(options.__internal__popToNavigator ? { pop: true } : undefined),
+      },
+    },
     withAnchor,
     internalParams,
   });
 
-  return { status: 'action', action };
+  return action ? { status: 'action', action } : { status: 'rejected' };
 }

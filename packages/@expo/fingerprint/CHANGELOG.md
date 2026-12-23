@@ -1,14 +1,65 @@
 # Changelog
 
-## Unpublished
+## 0.23.0
+
+### Minor Changes
+
+- Sort sources, directory entries, and autolinking arrays by code point instead of the system locale, so the fingerprint is the same on every machine. Fingerprints change once on upgrade for most projects. ([#53968](https://github.com/expo/expo/pull/53968) by [@expo-tuft](https://github.com/apps/expo-tuft))
+
+### Patch Changes
+
+- Drop the `glob` dependency and update `minimatch` to `^10.2.6`. ([#53091](https://github.com/expo/expo/pull/53091) by [@kitten](https://github.com/kitten))
+- Fix all Android Expo module sources being left out of the fingerprint when a module declares a gradle plugin that is resolved from Maven without a `sourceDir`, such as the one in `expo-widgets`. Native changes to Expo modules change the Android fingerprint again. ([#52153](https://github.com/expo/expo/pull/52153) by [@wildseansy](https://github.com/wildseansy))
+- Keep the modules that an app config requires from a linked dependency, such as a config plugin from a workspace package in a monorepo, in the fingerprint. Fingerprints change once on upgrade for projects that require such modules. ([#52371](https://github.com/expo/expo/pull/52371) by [@expo-tuft](https://github.com/apps/expo-tuft))
+- Use @expo/env instead of getenv to read environment variables. ([#52934](https://github.com/expo/expo/pull/52934) by [@kitten](https://github.com/kitten))
+- Updated dependencies. ([#52688](https://github.com/expo/expo/pull/52688), [#52934](https://github.com/expo/expo/pull/52934))
+  - @expo/env@2.7.0
+
+## 0.21.6
+
+### Patch Changes
+
+- Include the ES modules that an ES module config or config plugin imports in the fingerprint on Node.js 22.15 and later. Older Node versions still omit them, so the fingerprint of such a project differs between Node versions. On Node.js 22.15 and later, it changes once on upgrade. ([#51504](https://github.com/expo/expo/pull/51504) by [@YevheniiKotyrlo](https://github.com/YevheniiKotyrlo))
+- Updated dependencies. ([#51946](https://github.com/expo/expo/pull/51946))
+  - @expo/env@2.5.3
+
+## 0.21.5
+
+### Patch Changes
+
+- Updated dependencies. ([#51321](https://github.com/expo/expo/pull/51321))
+  - @expo/env@2.5.2
+
+## 0.21.4
+
+### Patch Changes
+
+- Fix the Expo config being silently left out of the fingerprint on Node 22.18+ when `app.config.ts` imports a `.ts` file. The module capture hook now forwards every `Module._compile` argument, so Node can still strip types from the imported file. ([#51168](https://github.com/expo/expo/pull/51168) by [@oikalyptus](https://github.com/oikalyptus))
+
+## 0.21.3
+
+### Patch Changes
+
+- Bump `semver` to `^7.7.4`. ([#50391](https://github.com/expo/expo/pull/50391) by [@hassankhan](https://github.com/hassankhan))
+
+## 0.21.2
+
+### Patch Changes
+
+- Force-bump all packages, due to migration to changesets. ([#50762](https://github.com/expo/expo/pull/50762) by [@kitten](https://github.com/kitten))
+- Updated dependencies. ([#50762](https://github.com/expo/expo/pull/50762))
+  - @expo/env@2.5.1
+
+## 0.21.1 — 2026-09-15
 
 ### 🛠 Breaking changes
 
+- Hash autolinked packages that live in a virtual store, such as pnpm's `node_modules/.pnpm`. Nested `node_modules` folders inside a package are still skipped. Fingerprints change once on upgrade for isolated installs. ([#48704](https://github.com/expo/expo/pull/48704) by [@kudo](https://github.com/kudo))
+- Normalized the resolved autolinking config before hashing (dependency maps become sorted arrays). Fingerprints change once on upgrade for every preset, including `strict`. `balanced` and `relaxed` also strip path fields, including `scriptPhases[].path`. ([#48661](https://github.com/expo/expo/pull/48661) by [@kudo](https://github.com/kudo))
+
 ### 🎉 New features
 
-### 🐛 Bug fixes
-
-### 💡 Others
+- Added `SourceSkips.AutolinkingConfigPaths` to omit filesystem path fields from the resolved `expo-modules-autolinking` and `react-native-config` configs. Linked module names and `scriptPhases` names still hash. `scriptPhases[].path` and path overrides from the project's **react-native.config.js**, such as `sourceDir`, are omitted. ([#48661](https://github.com/expo/expo/pull/48661) by [@kudo](https://github.com/kudo))
 
 ## 0.21.0 — 2026-09-10
 

@@ -152,6 +152,15 @@ export type RouterConfigOptions = {
   >;
 };
 
+/** The route that takes the place of a removed focused route. */
+export type RouteReplacement = {
+  name: string;
+  params?: object;
+  // A redirect goes on top of the remaining routes of a stack. Without it, a stack focuses the
+  // route below the removed route.
+  redirect?: boolean;
+};
+
 /**
  * Type of the router. Should match the `type` property in state.
  * If the type doesn't match, navigator-specific state will be discarded while preserving the
@@ -163,6 +172,19 @@ type RouterType<State extends NavigationState> = undefined extends State['type']
   ? { type?: State['type'] }
   : { type: State['type'] };
 
+/**
+ * What a router's `getStateForAction` returns when it does not produce a result itself.
+ */
+export enum RouterActionHandling {
+  /**
+   * Lets the base router handle the action. Only an `extendRouter` extension or an
+   * `extendRouterActions` reducer can return it.
+   */
+  Delegate = 'DELEGATE',
+  /** Leaves the action unhandled, so the navigator ignores it. */
+  Unhandled = 'UNHANDLED',
+}
+
 export type Router<
   State extends NavigationState,
   Action extends NavigationAction,
@@ -171,15 +193,25 @@ export type Router<
    * Take the current state and the route names the navigator declares, and return the state to
    * render until `ROUTE_NAMES_CHANGED` has been reconciled.
    *
-   * This is a render-phase fallback, not a state change. Return `state` when nothing was removed,
-   * and set `index` to `-1` when no declared route is left to focus.
+   * This is a render-phase fallback, not a state change. Remove the routes that are not declared,
+   * and set `index` to `-1` when the result has no route to focus. Return `state` itself when
+   * nothing changes.
    *
-   * This function will only be called in development, when route file is removed.
+   * The stack, tab, and drawer routers also update `routeNames` and add a fallback route when no
+   * route is left. They use the same function when `ROUTE_NAMES_CHANGED` changes the route names,
+   * for example when a route file is removed or a `Protected` guard removes its routes.
    *
    * @param state State object to filter.
    * @param routeNames Route names currently declared by the navigator.
+   * @param replacement The route that can replace the removed focused route.
+   * @param getReplacementRouteId The screen's getId function for the replacement route.
    */
-  getStateForDeclaredRoutes(state: State, routeNames: string[]): State;
+  getStateForDeclaredRoutes(
+    state: State,
+    routeNames: string[],
+    replacement?: RouteReplacement,
+    getReplacementRouteId?: RouterConfigOptions['routeGetIdList'][string]
+  ): State;
 
   /**
    * Take the current state and key of a route, and return a new state with the route focused
@@ -190,8 +222,20 @@ export type Router<
   getStateForRouteFocus(state: State, key: string): State;
 
   /**
+   * Adjusts browser history when navigation inside a child also changes its parent.
+   * For example, pushing Details inside an open drawer closes the drawer: return `replace`
+   * to reuse the drawer's browser entry for Details. Return `undefined` to keep the child's choice.
+   */
+  getBrowserHistoryForRouteFocus?(
+    previous: State,
+    next: State,
+    childAction?: RouterBrowserHistoryAction
+  ): RouterBrowserHistoryAction | undefined;
+
+  /**
    * Take the current state and action, and return a new state and the affected route key.
-   * If the action cannot be handled, return `null`. Custom routers must explicitly handle
+   * If the action cannot be handled, return `RouterActionHandling.Unhandled`. Returning `null` is
+   * deprecated. Use `isActionHandled` to check a result. Custom routers must explicitly handle
    * `ROUTE_NAMES_CHANGED` to durably reconcile state when their declared routes change.
    *
    * @param state State object to apply the action on.
@@ -202,7 +246,7 @@ export type Router<
     state: State,
     action: Action,
     options: RouterConfigOptions
-  ): RouterActionResult<State> | null;
+  ): RouterActionResult<State> | RouterActionHandling.Unhandled | null;
 
   /**
    * Whether the action should also change focus in parent navigator
@@ -221,10 +265,34 @@ export type Router<
   normalizeState?(state: State): State;
 
   /**
+   * Chooses how an accepted action changes browser history. For example, Stack PUSH returns
+   * `{ type: 'push' }`, so browser Back can return to the previous screen.
+   * `extendRouter` calls this after `normalizeState`. Its return value replaces any instruction
+   * from the base router; `undefined` updates the current browser entry without adding one.
+   */
+  getBrowserHistoryForAction?(
+    previous: State,
+    next: State,
+    action: Action
+  ): RouterBrowserHistoryAction | undefined;
+
+  /**
    * Action creators for the router.
    */
   actionCreators?: ActionCreators<Action>;
 };
+
+/** A router's instruction for synchronizing an accepted action with browser history. */
+export type RouterBrowserHistoryAction =
+  | { type: 'push' }
+  | { type: 'replace' }
+  | {
+      type: 'pop';
+      /** Fallback count for destinations without a tracked browser entry (e.g. an initial anchor). */
+      count: number;
+      /** Find the destination among tracked entries, including entries made by nested navigators. */
+      target?: { navigatorKey: string; routeKey: string };
+    };
 
 /**
  * The result of reducing a navigation action.
@@ -238,4 +306,11 @@ export type RouterActionResult<State extends NavigationState> = {
    * The key of the route affected by the action.
    */
   affectedRouteKey: string | undefined;
+  /**
+   * How this action changes browser history: `push` adds an entry, `pop` goes back,
+   * and `replace` (or omission) updates the current entry.
+   * For example, pushing Details returns `{ type: 'push' }`; Back returns `{ type: 'pop', count: 1 }`.
+   * Applied only if navigation succeeds. Restoring a browser entry does not add another entry.
+   */
+  browserHistory?: RouterBrowserHistoryAction;
 };

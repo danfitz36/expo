@@ -11,6 +11,8 @@
 // swiftlint:disable force_unwrapping
 // swiftlint:disable no_grouping_extension
 
+import EXUpdatesInterface
+import ExpoStructuredHeaders
 import Foundation
 import EASClient
 
@@ -40,7 +42,21 @@ private extension String {
 
     return self
   }
+
+  /**
+   Truncates a response body for inclusion in an error message. The message reaches JavaScript and
+   crash reporters, so an unbounded body (typically an HTML error page) must not be embedded whole.
+   Mirrors `MAX_ERROR_BODY_LENGTH` in the Android `FileDownloader`.
+   */
+  func truncatedForErrorMessage() -> String {
+    if count <= maxErrorBodyLength {
+      return self
+    }
+    return "\(prefix(maxErrorBodyLength))… (truncated, \(count) characters total)"
+  }
 }
+
+private let maxErrorBodyLength = 512
 
 private extension Dictionary where Iterator.Element == (key: String, value: Any) {
   func stringValueForCaseInsensitiveKey(_ searchKey: Key) -> String? {
@@ -141,6 +157,8 @@ public final class FileDownloader {
     errorBlock: @escaping ErrorBlock
   ) {
     let canAttemptPatch = allowPatch &&
+      expectedBase64URLEncodedSHA256Hash != nil &&
+      config.enableBsdiffPatchSupport &&
       asset.isLaunchAsset &&
       launchedUpdate != nil &&
       requestedUpdate != nil &&
@@ -154,7 +172,6 @@ public final class FileDownloader {
     ) { data, response in
       guard let data else {
         let error = UpdatesError.fileDownloaderAssetDownloadEmptyResponse(url: url)
-        self.logger.error(cause: error, code: UpdatesErrorCode.assetsFailedToLoad)
         errorBlock(error)
         return
       }
@@ -165,8 +182,8 @@ public final class FileDownloader {
 
       if !skipPatchProcessing && isPatch && !canAttemptPatch {
         self.logger.warn(
-          message: "Received patch when patch support disabled for asset \(asset.key ?? asset.filename)",
-          code: UpdatesErrorCode.assetsFailedToLoad,
+          .remotePatchFallback,
+          values: ["assetKey": asset.key ?? asset.filename, "reason": "patchDisabled"],
           updateId: requestedUpdate?.updateId.uuidString,
           assetId: asset.key ?? asset.filename
         )
@@ -193,8 +210,8 @@ public final class FileDownloader {
         let patchMetadata {
         guard let launchedUpdate else {
           self.logger.warn(
-            message: "Missing launched update when attempting to apply diff for asset \(asset.key ?? asset.filename); retrying with full download",
-            code: UpdatesErrorCode.assetsFailedToLoad,
+            .remotePatchFallback,
+            values: ["assetKey": asset.key ?? asset.filename, "reason": "missingLaunchedUpdate"],
             updateId: requestedUpdate?.updateId.uuidString,
             assetId: asset.key ?? asset.filename
           )
@@ -216,8 +233,8 @@ public final class FileDownloader {
         }
         if !Self.validatePatchResponseMetadata(patchMetadata, launchedUpdate: launchedUpdate, requestedUpdate: requestedUpdate) {
           self.logger.warn(
-            message: "Patch response missing required headers or had mismatched identifiers; retrying with full asset download",
-            code: UpdatesErrorCode.assetsFailedToLoad,
+            .remotePatchFallback,
+            values: ["assetKey": asset.key ?? asset.filename, "reason": "invalidHeaders"],
             updateId: requestedUpdate?.updateId.uuidString,
             assetId: asset.key ?? asset.filename
           )
@@ -249,10 +266,10 @@ public final class FileDownloader {
           successBlock(patchedData, response, hashBase64String)
           return
         } catch {
-          let updatesError = UpdatesError.fileDownloaderUnknownError(cause: error)
-          self.logger.error(
-            cause: updatesError,
-            code: UpdatesErrorCode.assetsFailedToLoad,
+          self.logger.warn(
+            .remotePatchFallback,
+            cause: error,
+            values: ["assetKey": asset.key ?? asset.filename, "reason": "applyFailed"],
             updateId: requestedUpdate?.updateId.uuidString,
             assetId: asset.key ?? asset.filename
           )
@@ -281,7 +298,6 @@ public final class FileDownloader {
           expectedBase64URLEncodedSHA256Hash: expectedBase64URLEncodedSHA256Hash,
           actualBase64URLEncodedSHA256Hash: hashBase64String
         )
-        self.logger.error(cause: error, code: UpdatesErrorCode.assetsFailedToLoad)
         errorBlock(error)
         return
       }
@@ -292,12 +308,10 @@ public final class FileDownloader {
         return
       } catch {
         let cause = UpdatesError.fileDownloaderAssetFileWriteFailed(cause: error, destinationPath: destinationPath)
-        self.logger.error(cause: cause, code: UpdatesErrorCode.assetsFailedToLoad)
         errorBlock(cause)
         return
       }
     } errorBlock: { error in
-      self.logger.error(cause: error, code: UpdatesErrorCode.assetsFailedToLoad)
       errorBlock(error)
     }
   }
@@ -327,7 +341,6 @@ public final class FileDownloader {
     ) { data, response in
       guard let response = response as? HTTPURLResponse else {
         let error = UpdatesError.fileDownloaderResponseNotHTTPURLResponse
-        self.logger.error(cause: error, code: UpdatesErrorCode.unknown)
         errorBlock(error)
         return
       }
@@ -354,18 +367,23 @@ public final class FileDownloader {
     do {
       extraHeaders = try database.serverDefinedHeaders(withScopeKey: scopeKey) ?? [:]
     } catch {
-      logger.error(cause: UpdatesError.fileDownloaderServerDefinedHeaderFailure(cause: error))
+      logger.warn(.localMetadataReadFailed, cause: error, values: ["field": "serverDefinedHeaders"])
     }
 
+    var extraClientParams: [String: String]?
     do {
-      if let extraClientParams = try database.extraParams(withScopeKey: scopeKey) {
-        let structuredHeaderDictionary = try StringDictionary(value: extraClientParams.mapValues({ value in
-          try StringItem(value: value)
-        }))
-        extraHeaders["Expo-Extra-Params"] = structuredHeaderDictionary.serialize()
-      }
+      extraClientParams = try database.extraParams(withScopeKey: scopeKey)
     } catch {
-      logger.error(cause: UpdatesError.fileDownloaderExtraParamFailure(cause: error))
+      logger.warn(.localMetadataReadFailed, cause: error, values: ["field": "extraParams"])
+    }
+
+    if let extraClientParams {
+      do {
+        let dictionary = StructuredDictionary(extraClientParams.map { ($0.key, .string($0.value)) })
+        extraHeaders["Expo-Extra-Params"] = try StructuredHeaders.serialize(dictionary)
+      } catch {
+        logger.warn(.remoteExtraParamsHeaderInvalid, cause: error)
+      }
     }
 
     if let launchedUpdate {
@@ -379,13 +397,11 @@ public final class FileDownloader {
     do {
       let failedUpdateIDs = try database.recentUpdateIdsWithFailedLaunch()
       if !failedUpdateIDs.isEmpty {
-        let structuredHeaderList = try StringList(value: failedUpdateIDs.map({ item in
-          try StringItem(value: item.uuidString.lowercased())
-        }))
-        extraHeaders["Expo-Recent-Failed-Update-IDs"] = structuredHeaderList.serialize()
+        let list = StructuredList(failedUpdateIDs.map { .string($0.uuidString.lowercased()) })
+        extraHeaders["Expo-Recent-Failed-Update-IDs"] = try StructuredHeaders.serialize(list)
       }
     } catch {
-      logger.error(cause: UpdatesError.fileDownloaderExtraParamFailure(cause: error))
+      logger.warn(.localMetadataReadFailed, cause: error, values: ["field": "recentFailedUpdateIds"])
     }
 
     return extraHeaders
@@ -746,7 +762,6 @@ public final class FileDownloader {
 
     guard let data = data else {
       let cause = UpdatesError.fileDownloaderRemoteUpdateMissingBody
-      logger.error(cause: cause, code: UpdatesErrorCode.unknown)
       errorBlock(cause)
       return
     }
@@ -761,7 +776,6 @@ public final class FileDownloader {
       guard
         let boundaryParameterValue: String = contentTypeParameters.optionalValue(forKey: "boundary") else {
         let cause = UpdatesError.fileDownloaderMissingMultipartBoundary
-        logger.error(cause: cause, code: UpdatesErrorCode.unknown)
         errorBlock(cause)
         return
       }
@@ -847,7 +861,6 @@ public final class FileDownloader {
 
     if !completed {
       let cause = UpdatesError.fileDownloaderErrorReadingMultipartResponse
-      logger.error(cause: cause, code: .unknown)
       errorBlock(cause)
       return
     }
@@ -864,7 +877,6 @@ public final class FileDownloader {
 
       guard let parsedExtensions = parsedExtensions as? [String: Any] else {
         let cause = UpdatesError.fileDownloaderMultipartExtensionsPartParseFailed
-        logger.error(cause: cause, code: .unknown)
         errorBlock(cause)
         return
       }
@@ -874,7 +886,6 @@ public final class FileDownloader {
 
     if config.enableExpoUpdatesProtocolV0CompatibilityMode && manifestPartHeadersAndData == nil {
       let cause = UpdatesError.fileDownloaderMultipartMissingManifestVersion0
-      logger.error(cause: cause, code: .unknown)
       errorBlock(cause)
       return
     }
@@ -993,14 +1004,14 @@ public final class FileDownloader {
         } else {
           cause = UpdatesError.fileDownloaderCodeSigningUnknownError(cause: error)
         }
-        self.logger.error(cause: cause, code: .unknown)
+        logger.error(.systemCodeSigningVerificationFailed, cause: cause, values: ["kind": "directive"])
         errorBlock(cause)
         return
       }
 
       if signatureValidationResult.validationResult == .invalid {
         let cause = UpdatesError.fileDownloaderCodeSigningIncorrectSignature
-        self.logger.error(cause: cause, code: .unknown)
+        logger.error(.systemCodeSigningVerificationFailed, cause: cause, values: ["kind": "directive"])
         errorBlock(cause)
         return
       }
@@ -1012,7 +1023,6 @@ public final class FileDownloader {
             directive = try UpdateDirective.fromJSONData(responsePartInfo.body)
           } catch {
             let cause = UpdatesError.fileDownloaderDirectiveParseFailed(cause: error)
-            self.logger.error(cause: cause, code: .unknown)
             errorBlock(cause)
             return
           }
@@ -1020,7 +1030,7 @@ public final class FileDownloader {
           if expoProjectInformation.projectId != directive.signingInfo?.easProjectId ||
             expoProjectInformation.scopeKey != directive.signingInfo?.scopeKey {
             let cause = UpdatesError.fileDownloaderCodeSigningCertificateScopeKeyOrProjectIdMismatch
-            self.logger.error(cause: cause, code: .unknown)
+            logger.error(.systemCodeSigningVerificationFailed, cause: cause, values: ["kind": "directive"])
             errorBlock(cause)
             return
           }
@@ -1034,7 +1044,6 @@ public final class FileDownloader {
       directive = try UpdateDirective.fromJSONData(responsePartInfo.body)
     } catch {
       let cause = UpdatesError.fileDownloaderDirectiveParseFailed(cause: error)
-      self.logger.error(cause: cause, code: .unknown)
       errorBlock(cause)
       return
     }
@@ -1055,14 +1064,12 @@ public final class FileDownloader {
       manifest = try JSONSerialization.jsonObject(with: responsePartInfo.body) as? [String: Any]
     } catch {
       let cause = UpdatesError.fileDownloaderManifestParseFailed(cause: error)
-      logger.error(cause: cause, code: .unknown)
       errorBlock(cause)
       return
     }
 
     guard let manifest = manifest else {
       let cause = UpdatesError.fileDownloaderManifestParseFailed(cause: nil)
-      logger.error(cause: cause, code: .unknown)
       errorBlock(cause)
       return
     }
@@ -1118,14 +1125,14 @@ public final class FileDownloader {
         } else {
           cause = UpdatesError.fileDownloaderCodeSigningUnknownError(cause: error)
         }
-        self.logger.error(cause: cause, code: .unknown)
+        logger.error(.systemCodeSigningVerificationFailed, cause: cause, values: ["kind": "manifest"])
         errorBlock(cause)
         return
       }
 
       if signatureValidationResult.validationResult == .invalid {
         let cause = UpdatesError.fileDownloaderCodeSigningIncorrectSignature
-        self.logger.error(cause: cause, code: .unknown)
+        logger.error(.systemCodeSigningVerificationFailed, cause: cause, values: ["kind": "manifest"])
         errorBlock(cause)
         return
       }
@@ -1146,7 +1153,6 @@ public final class FileDownloader {
             // this will ensure invalid manifests can be easily debugged.
             // For example, this will catch nullish sdkVersion assertions.
             let cause = UpdatesError.fileDownloaderManifestParseFailed(cause: error)
-            self.logger.error(cause: cause, code: .unknown)
             errorBlock(cause)
             return
           }
@@ -1155,7 +1161,7 @@ public final class FileDownloader {
           if expoProjectInformation.projectId != manifestForProjectInformation.easProjectId() ||
             expoProjectInformation.scopeKey != manifestForProjectInformation.scopeKey() {
             let cause = UpdatesError.fileDownloaderCodeSigningCertificateScopeKeyOrProjectIdMismatch
-            self.logger.error(cause: cause, code: .unknown)
+            logger.error(.systemCodeSigningVerificationFailed, cause: cause, values: ["kind": "manifest"])
             errorBlock(cause)
             return
           }
@@ -1179,14 +1185,12 @@ public final class FileDownloader {
       // this will ensure invalid manifests can be easily debugged.
       // For example, this will catch nullish sdkVersion assertions.
       let cause = UpdatesError.fileDownloaderManifestParseFailed(cause: error)
-      self.logger.error(cause: cause, code: .unknown)
       errorBlock(cause)
       return
     }
 
     if !SelectionPolicies.doesUpdate(update, matchFilters: responsePartInfo.responseHeaderData.manifestFilters) {
       let cause = UpdatesError.fileDownloaderManifestFilterManifestMismatch
-      self.logger.error(cause: cause, code: .unknown)
       errorBlock(cause)
       return
     }
@@ -1208,7 +1212,6 @@ public final class FileDownloader {
       }
       guard let response = response else {
         let cause = UpdatesError.fileDownloaderUnknownError(cause: error!)
-        self.logger.error(cause: cause, code: .unknown)
         errorBlock(cause)
         return
       }
@@ -1217,10 +1220,9 @@ public final class FileDownloader {
         httpResponse.statusCode < 200 || httpResponse.statusCode >= 300 {
         let encoding = FileDownloader.encoding(fromResponse: httpResponse)
         let body = data.let { it in
-          String(data: it, encoding: encoding)
+          String(data: it, encoding: encoding)?.truncatedForErrorMessage()
         } ?? "Unknown body response"
         let cause = UpdatesError.fileDownloaderHTTPResponseError(statusCode: httpResponse.statusCode, body: body)
-        self.logger.error(cause: cause, code: .unknown)
         errorBlock(cause)
         return
       }

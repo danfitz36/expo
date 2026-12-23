@@ -8,12 +8,23 @@ import { events } from '2g';
 import type { ExpoConfig } from '@expo/config';
 import { getConfig } from '@expo/config';
 import { getMetroServerRoot, resolveRelativeEntryPoint } from '@expo/config/paths';
-import type { SerialAsset } from '@expo/metro-config/build/serializer/serializerAssets';
+import { getServerRunModuleStatement } from '@expo/metro-config/build/serializer/getServerRunModuleStatement';
+import { serializeServerBundleAsync } from '@expo/metro-config/build/serializer/serializeServerBundle';
+import {
+  getModuleReferences,
+  type ModuleReferences,
+  type SerialAsset,
+} from '@expo/metro-config/build/serializer/serializerAssets';
 import { sourceMapStringNonBlocking } from '@expo/metro-config/build/serializer/sourceMap';
 import type { TransformProfile } from '@expo/metro/metro-babel-transformer';
+import type { ChangeEvent } from '@expo/metro/metro-file-map';
 import type { CustomResolverOptions } from '@expo/metro/metro-resolver';
 import baseJSBundle from '@expo/metro/metro/DeltaBundler/Serializers/baseJSBundle';
-import type { DeltaResult, TransformInputOptions } from '@expo/metro/metro/DeltaBundler/types';
+import type {
+  DeltaResult,
+  SerializerOptions as MetroSerializerOptions,
+  TransformInputOptions,
+} from '@expo/metro/metro/DeltaBundler/types';
 import type {
   default as MetroHmrServer,
   Client as MetroHmrClient,
@@ -22,25 +33,23 @@ import type { GraphRevision } from '@expo/metro/metro/IncrementalBundler';
 import type MetroServer from '@expo/metro/metro/Server';
 import bundleToString from '@expo/metro/metro/lib/bundleToString';
 import getGraphId from '@expo/metro/metro/lib/getGraphId';
+import { RESERVED_STRING } from '@expo/metro/metro/lib/reservedString';
 import type { GetStreamingContentOptions } from '@expo/router-server/build/server/renderStreamingContent';
-import type { GetStaticContentOptions } from '@expo/router-server/build/static/renderStaticContent';
 import assert from 'assert';
 import chalk from 'chalk';
 import type { RouteNode } from 'expo-router/build/Route';
-import {
-  type RouteInfo,
-  type RoutesManifest,
-  type ImmutableRequest,
-  resolveLoaderContextKey,
-} from 'expo-server/private';
+import type { LoaderFunction } from 'expo-server';
+import { type RouteInfo, type RoutesManifest, type ImmutableRequest } from 'expo-server/private';
 import path from 'path';
 
+import { getSvgFaviconHref } from '../../../export/favicon';
 import type {
   BundleAssetWithFileHashes,
   ExportAssetDescriptor,
   ExportAssetMap,
 } from '../../../export/saveAssets';
 import { Log } from '../../../log';
+import { isPathInside } from '../../../utils/dir';
 import { env } from '../../../utils/env';
 import { CommandError } from '../../../utils/errors';
 import { toPosixPath } from '../../../utils/filePath';
@@ -60,19 +69,22 @@ import { InterstitialPageMiddleware } from '../middleware/InterstitialPageMiddle
 import { OpenHostSupportEntry, OpenMiddleware, OpenPlatform } from '../middleware/OpenMiddleware';
 import { RuntimeRedirectMiddleware } from '../middleware/RuntimeRedirectMiddleware';
 import { ServeStaticMiddleware } from '../middleware/ServeStaticMiddleware';
-import type { ExpoMetroOptions } from '../middleware/metroOptions';
+import type { ExpoMetroOptions, SerializerOptions } from '../middleware/metroOptions';
 import {
   convertPathToModuleSpecifier,
   createBundleUrlPath,
   createBundleOsPath,
   getAsyncRoutesFromExpoConfig,
   getBaseUrlFromExpoConfig,
+  getChunkingStrategyFromExpoConfig,
   getMetroDirectBundleOptions,
+  isServerEnvironment,
 } from '../middleware/metroOptions';
 import { prependMiddleware } from '../middleware/mutations';
 import { createInfoHandler, createOpen } from '../middleware/openHandlers';
 import type { ServerNext, ServerRequest, ServerResponse } from '../middleware/server.types';
 import { startTypescriptTypeGenerationAsync } from '../type-generation/startTypescriptTypeGeneration';
+import type { MetroTerminalReporter } from './MetroTerminalReporter';
 import {
   createServerComponentsMiddleware,
   fileURLToFilePath,
@@ -85,6 +97,7 @@ import {
   attachImportStackToRootMessage,
   dropStackIfContainsCodeFrame,
   getErrorOverlayHtmlAsync,
+  HAS_LOGGED_SYMBOL,
   IS_METRO_BUNDLE_ERROR_SYMBOL,
 } from './metroErrorInterface';
 import { metroWatchTypeScriptFiles } from './metroWatchTypeScriptFiles';
@@ -98,13 +111,16 @@ import {
   getRouterDirectoryModuleIdWithManifest,
   hasWarnedAboutApiRoutes,
   isApiRouteConvention,
+  isApiRoutesEnabled,
+  isExpoRouterApp,
   warnInvalidWebOutput,
 } from './router';
 import { serialAssetsToStaticContentAssets } from './serializeHtml';
+import { getServerEntryArtifact, persistServerArtifacts } from './serverArtifacts';
 import { observeAnyFileChanges, observeFileChanges } from './waitForMetroToObserveTypeScriptFile';
 
 export type ExpoRouterRuntimeManifest = Awaited<
-  ReturnType<typeof import('@expo/router-server/build/static/renderStaticContent').getManifest>
+  ReturnType<typeof import('@expo/router-server/build/server/render').getManifest>
 >;
 
 type SSRLoadModuleFunc = <T extends Record<string, any>>(
@@ -113,13 +129,30 @@ type SSRLoadModuleFunc = <T extends Record<string, any>>(
   extras?: { hot?: boolean }
 ) => Promise<T>;
 
+type LoaderRouteModule = { loader?: LoaderFunction<unknown> };
+
+type LoaderGraph = {
+  entryFilePath: string;
+  graph: GraphRevision['graph'];
+  /** A change to any file can fix a failed build. */
+  hasFailedBuild?: boolean;
+};
+
 type ResolveMetadataFunction =
-  typeof import('@expo/router-server/build/static/renderStaticContent').resolveMetadata;
+  typeof import('@expo/router-server/build/server/render').resolveMetadata;
+
+/** `renderAsync` resolves the matched route and params itself. */
+type StaticRenderOptions = Omit<GetStreamingContentOptions, 'route' | 'params'>;
 
 type DevServerRenderOptions = {
   loader?: GetStreamingContentOptions['loader'];
   metadata?: Awaited<ReturnType<ResolveMetadataFunction>>;
+  route: GetStreamingContentOptions['route'];
   params: Record<string, string | string[]>;
+};
+
+type MetroModuleOptions = Pick<MetroSerializerOptions, 'sourceMapUrl' | 'getSourceUrl'> & {
+  unstable_transformProfile?: TransformProfile;
 };
 
 interface BundleDirectResult {
@@ -128,7 +161,9 @@ interface BundleDirectResult {
   nextRevId: string;
   bundle: string;
   map: string;
-  /** Defined if the output is multi-bundle. */
+  /** Defined for single-bundle output; artifacts carry these references in their own metadata. */
+  metadata?: ModuleReferences;
+  /** Defined when the serializer output has been prepared for export. */
   artifacts?: SerialAsset[];
   assets?: readonly BundleAssetWithFileHashes[];
 }
@@ -141,13 +176,13 @@ interface SSRModuleContentsResult extends Omit<BundleDirectResult, 'bundle'> {
   filename: string;
   src: string;
   map: string;
+  /** Runs the bundle in the server runtime. `hot` registers it for SSR HMR. */
+  evaluate<T extends Record<string, any>>(extras?: { hot?: boolean }): T;
 }
 
 // TODO(@kitten): We access this here to run server-side code bundled by metro
 // It's not isolated into a worker thread yet
-// Check `metro-require/require.ts` for how this function is defined
 declare namespace globalThis {
-  const __c: (() => void) | undefined;
   let __expo_rsc_inject_module: (params: { code: string; id: string }) => void | undefined;
 }
 
@@ -172,10 +207,10 @@ export const event = events('devserver');
 
 export class MetroBundlerDevServer extends BundlerDevServer {
   private metro: MetroServer | null = null;
+  private terminalReporter: MetroTerminalReporter | null = null;
   private hmrServer: MetroHmrServer<MetroHmrClient> | null = null;
   private ssrHmrClients: Map<string, MetroHmrClient> = new Map();
-  private loaderGraphListeners: Map<string, () => void> = new Map();
-  private pendingLoaderInvalidationChangeIds: Set<string> = new Set();
+  private loaderGraphs: Map<string, LoaderGraph> = new Map();
   isReactServerComponentsEnabled?: boolean;
   isReactServerRoutesEnabled?: boolean;
 
@@ -190,52 +225,20 @@ export class MetroBundlerDevServer extends BundlerDevServer {
     includeSourceMaps,
     descriptor,
   }: {
-    contents: { src: string; map?: any } | null | undefined;
+    contents: { src: string; map?: any; artifacts?: SerialAsset[] } | null | undefined;
     artifactFilename: string;
     files: ExportAssetMap;
     includeSourceMaps?: boolean;
-    routeId?: string;
     descriptor: Partial<ExportAssetDescriptor>;
   }) {
-    if (!contents) return;
+    if (!contents) return artifactFilename;
 
-    let src = contents.src;
-    if (includeSourceMaps && contents.map) {
-      // TODO(kitten): Merge the source map transformer in the future
-      // https://github.com/expo/expo/blob/0dffdb15/packages/%40expo/metro-config/src/serializer/serializeChunks.ts#L422-L439
-      // Alternatively, check whether `sourcesRoot` helps here
-      const artifactBasename = encodeURIComponent(path.basename(artifactFilename) + '.map');
-      // Match only the trailing sourcemap directive
-      src = src.replace(
-        /(?<=^|\n)\/\/# sourceMappingURL=[^\n]*(?=\s*$)/,
-        `//# sourceMappingURL=${artifactBasename}`
-      );
-      const parsedMap = typeof contents.map === 'string' ? JSON.parse(contents.map) : contents.map;
-      const mapData: any = {
-        ...descriptor,
-        contents: JSON.stringify({
-          version: parsedMap.version,
-          sources: parsedMap.sources.map((source: string) => {
-            source =
-              typeof source === 'string' && source.startsWith(this.projectRoot)
-                ? path.relative(this.projectRoot, source)
-                : source;
-            return convertPathToModuleSpecifier(source);
-          }),
-          sourcesContent: new Array(parsedMap.sources.length).fill(null),
-          names: parsedMap.names,
-          mappings: parsedMap.mappings,
-        }),
-        targetDomain: 'server',
-      };
-      files.set(artifactFilename + '.map', mapData);
-    }
-    const fileData: ExportAssetDescriptor = {
-      ...descriptor,
-      contents: src,
-      targetDomain: 'server',
-    };
-    files.set(artifactFilename, fileData);
+    assert(contents.artifacts, 'Expected serialized artifacts for a server export.');
+    return persistServerArtifacts(
+      contents.artifacts.filter((artifact) => includeSourceMaps || artifact.type !== 'map'),
+      files,
+      descriptor
+    );
   }
 
   private async exportMiddlewareAsync({
@@ -258,12 +261,20 @@ export class MetroBundlerDevServer extends BundlerDevServer {
     const middlewareFilePath = path.isAbsolute(manifest.middleware.file)
       ? manifest.middleware.file
       : path.join(appDir, manifest.middleware.file);
-    const contents = await this.bundleApiRoute(middlewareFilePath, { platform });
+    const serverOutputExtension = this.serverOutputExtension;
     const artifactFilename = convertPathToModuleSpecifier(
-      path.join(outputDir, path.relative(appDir, middlewareFilePath.replace(/\.[tj]sx?$/, '.js')))
+      path.join(
+        outputDir,
+        path.relative(appDir, middlewareFilePath.replace(/\.[tj]sx?$/, serverOutputExtension))
+      )
     );
+    const contents = await this.bundleApiRoute(middlewareFilePath, {
+      platform,
+      entryFilename: artifactFilename,
+      includeSourceMaps: !!includeSourceMaps,
+    });
 
-    await this.exportServerRouteAsync({
+    const filename = await this.exportServerRouteAsync({
       contents,
       artifactFilename,
       files,
@@ -274,7 +285,7 @@ export class MetroBundlerDevServer extends BundlerDevServer {
     });
 
     // Remap the middleware file to represent the output file.
-    manifest.middleware.file = artifactFilename;
+    manifest.middleware.file = filename;
   }
 
   async exportExpoRouterApiRoutesAsync({
@@ -290,6 +301,7 @@ export class MetroBundlerDevServer extends BundlerDevServer {
     platform: string;
   }): Promise<{ files: ExportAssetMap; manifest: RoutesManifest<string> }> {
     const { routerRoot } = this.instanceMetroOptions;
+    const serverOutputExtension = this.serverOutputExtension;
     assert(
       routerRoot != null,
       'The server must be started before calling exportExpoRouterApiRoutesAsync.'
@@ -332,17 +344,25 @@ export class MetroBundlerDevServer extends BundlerDevServer {
 
     for (const route of manifest.apiRoutes) {
       const filepath = path.isAbsolute(route.file) ? route.file : path.join(appDir, route.file);
-      const contents = await this.bundleApiRoute(filepath, { platform });
-
       const artifactFilename =
         route.page === rscPath
           ? // HACK: Add RSC renderer to the output...
-            convertPathToModuleSpecifier(path.join(outputDir, '.' + rscPath + '.js'))
+            convertPathToModuleSpecifier(
+              path.join(outputDir, '.' + rscPath + serverOutputExtension)
+            )
           : convertPathToModuleSpecifier(
-              path.join(outputDir, path.relative(appDir, filepath.replace(/\.[tj]sx?$/, '.js')))
+              path.join(
+                outputDir,
+                path.relative(appDir, filepath.replace(/\.[tj]sx?$/, serverOutputExtension))
+              )
             );
+      const contents = await this.bundleApiRoute(filepath, {
+        platform,
+        entryFilename: artifactFilename,
+        includeSourceMaps: !!includeSourceMaps,
+      });
 
-      await this.exportServerRouteAsync({
+      const filename = await this.exportServerRouteAsync({
         contents,
         artifactFilename,
         files,
@@ -352,13 +372,14 @@ export class MetroBundlerDevServer extends BundlerDevServer {
         },
       });
       // Remap the manifest files to represent the output files.
-      route.file = artifactFilename;
+      route.file = filename;
     }
 
     return {
       manifest: {
         ...manifest,
         htmlRoutes: prerenderManifest.htmlRoutes,
+        ...(this.instanceMetroOptions.mode === 'development' && { mode: 'development' }),
       },
       files,
     };
@@ -376,17 +397,20 @@ export class MetroBundlerDevServer extends BundlerDevServer {
     includeSourceMaps?: boolean;
     platform?: string;
   }) {
+    const artifactFilename = `_expo/server/render${this.serverOutputExtension}`;
     const renderModule = await this.ssrLoadModuleContents(
       require.resolve('@expo/router-server/node/render.js'),
       {
         environment: 'node',
         platform,
+        entryFilename: artifactFilename,
+        includeSourceMaps: !!includeSourceMaps,
       }
     );
 
-    await this.exportServerRouteAsync({
+    return this.exportServerRouteAsync({
       contents: renderModule,
-      artifactFilename: '_expo/server/render.js',
+      artifactFilename,
       files,
       includeSourceMaps,
       descriptor: {
@@ -394,8 +418,6 @@ export class MetroBundlerDevServer extends BundlerDevServer {
         targetDomain: 'server',
       },
     });
-
-    return files;
   }
 
   /**
@@ -417,14 +439,21 @@ export class MetroBundlerDevServer extends BundlerDevServer {
     files: ExportAssetMap;
     outputDir: string;
     includeSourceMaps: boolean;
-  }): Promise<void> {
+  }): Promise<Map<string, string>> {
+    const filenames = new Map<string, string>();
     // NOTE(@hassankhan): Should we parallelize loader bundling?
     for (const entry of entryPoints) {
-      const contents = await this.bundleLoader(entry.file, { platform });
       const pagePath = entry.page.startsWith('/') ? entry.page.slice(1) : entry.page;
-      const artifactFilename = convertPathToModuleSpecifier(path.join(outputDir, pagePath + '.js'));
+      const artifactFilename = convertPathToModuleSpecifier(
+        path.join(outputDir, pagePath + this.serverOutputExtension)
+      );
+      const contents = await this.bundleLoader(entry.file, {
+        platform,
+        entryFilename: artifactFilename,
+        includeSourceMaps: !!includeSourceMaps,
+      });
 
-      await this.exportServerRouteAsync({
+      const filename = await this.exportServerRouteAsync({
         contents,
         artifactFilename,
         files,
@@ -433,7 +462,9 @@ export class MetroBundlerDevServer extends BundlerDevServer {
           loaderId: entry.page,
         },
       });
+      filenames.set(entry.page, filename);
     }
+    return filenames;
   }
 
   async getExpoRouterRoutesManifestAsync({ appDir }: { appDir: string }) {
@@ -453,6 +484,10 @@ export class MetroBundlerDevServer extends BundlerDevServer {
       );
     }
 
+    if (!isApiRoutesEnabled(exp)) {
+      manifest.apiRoutes = [];
+    }
+
     return manifest;
   }
 
@@ -461,7 +496,7 @@ export class MetroBundlerDevServer extends BundlerDevServer {
     htmlManifest: ExpoRouterRuntimeManifest;
   }> {
     const { exp } = getConfig(this.projectRoot);
-    // NOTE: This could probably be folded back into `renderStaticContent` when expo-asset and font support RSC.
+    // NOTE: This could probably be folded back into `render` when expo-asset and font support RSC.
     const { getBuildTimeServerManifestAsync, getManifest } = await this.ssrLoadModule<
       typeof import('@expo/router-server/build/static/getServerManifest')
     >(require.resolve('@expo/router-server/build/static/getServerManifest.js'), {
@@ -481,12 +516,10 @@ export class MetroBundlerDevServer extends BundlerDevServer {
   async getStaticRenderFunctionAsync(): Promise<{
     serverManifest: RoutesManifest<string>;
     manifest: ExpoRouterRuntimeManifest;
-    renderAsync: (
-      path: string,
-      route: RouteNode,
-      opts?: GetStaticContentOptions
-    ) => Promise<string>;
-    executeLoaderAsync: (path: string, route: RouteNode) => Promise<Response | undefined>;
+    renderAsync: (path: string, route: RouteNode, opts?: StaticRenderOptions) => Promise<string>;
+    createLoaderExecutor: (
+      file: string
+    ) => (path: string, route: RouteNode) => Promise<Response | undefined>;
   }> {
     const { routerRoot } = this.instanceMetroOptions;
     assert(
@@ -497,48 +530,74 @@ export class MetroBundlerDevServer extends BundlerDevServer {
     const appDir = path.join(this.projectRoot, routerRoot);
     const url = this.getDevServerUrlOrAssert();
 
-    const { getStaticContent, getManifest, getBuildTimeServerManifestAsync } =
-      await this.ssrLoadModule<
-        typeof import('@expo/router-server/build/static/renderStaticContent')
-      >(require.resolve('@expo/router-server/node/render.js'), {
-        // This must always use the legacy rendering resolution (no `react-server`) because it leverages
-        // the previous React SSG utilities which aren't available in React 19.
-        environment: 'node',
-      });
+    const { getStreamingContent, resolveMetadata, getManifest, getBuildTimeServerManifestAsync } =
+      await this.ssrLoadModule<typeof import('@expo/router-server/build/server/render')>(
+        require.resolve('@expo/router-server/node/render.js'),
+        {
+          environment: 'node',
+        }
+      );
 
     const { exp } = getConfig(this.projectRoot);
-    const useServerRendering = exp.extra?.router?.unstable_useServerRendering ?? false;
-    const isExportingWithSSR =
-      exp.web?.output === 'server' && useServerRendering && !this.isReactServerComponentsEnabled;
+    const isExportingWithSSR = exp.web?.output === 'server' && !this.isReactServerComponentsEnabled;
 
     const serverManifest = await getBuildTimeServerManifestAsync({
       ...exp.extra?.router,
       // Skip static params expansion in SSR mode, routes are matched at runtime instead
       skipStaticParams: isExportingWithSSR,
     });
+    const inflatedServerManifest = inflateManifest(serverManifest);
 
     return {
       serverManifest,
-      // Get routes from Expo Router.
       manifest: await getManifest({ preserveApiRoutes: false, ...exp.extra?.router }),
-      // Get route generating function
       renderAsync: async (path, route, opts?) => {
         const location = new URL(path, url);
-        return await getStaticContent(location, opts);
-      },
-      executeLoaderAsync: async (path, route) => {
-        const location = new URL(path, url);
-
-        const resolvedLoaderRoute = fromRuntimeManifestRoute(location.pathname, route, {
-          serverManifest: inflateManifest(serverManifest),
+        const resolvedRoute = fromRuntimeManifestRoute(location.pathname, route, {
+          serverManifest: inflatedServerManifest,
           appDir,
         });
+        const metadata = resolvedRoute
+          ? await resolveMetadata({
+              route: { file: resolvedRoute.file, page: resolvedRoute.contextKey },
+              request: undefined,
+              params: resolvedRoute.params,
+            })
+          : undefined;
+        return await getStreamingContent(location, {
+          ...opts,
+          ...(metadata !== undefined ? { metadata } : {}),
+          ...(resolvedRoute
+            ? {
+                route: { file: resolvedRoute.file, page: resolvedRoute.contextKey },
+                params: resolvedRoute.params,
+              }
+            : {
+                // Internal routes such as the sitemap and the generated not-found page.
+                route: { file: route.contextKey, page: location.pathname, generated: true },
+                params: {},
+              }),
+          output: 'static',
+        });
+      },
+      createLoaderExecutor: (file) => {
+        let pendingRouteModule: Promise<LoaderRouteModule> | undefined;
 
-        if (!resolvedLoaderRoute) {
-          return undefined;
-        }
+        return async (path, route) => {
+          const location = new URL(path, url);
 
-        return this.executeServerDataLoaderAsync(location, resolvedLoaderRoute);
+          const resolvedLoaderRoute = fromRuntimeManifestRoute(location.pathname, route, {
+            serverManifest: inflatedServerManifest,
+            appDir,
+          });
+
+          if (!resolvedLoaderRoute) {
+            return undefined;
+          }
+
+          pendingRouteModule ??= this.loadLoaderModuleAsync(file);
+          return this.executeLoaderModuleAsync(location, resolvedLoaderRoute, pendingRouteModule);
+        };
       },
     };
   }
@@ -574,7 +633,7 @@ export class MetroBundlerDevServer extends BundlerDevServer {
       mode,
       minify,
       environment: 'client',
-      serializerIncludeMaps: includeSourceMaps,
+      includeSourceMaps,
       mainModuleName: resolvedMainModuleName,
       lazy: !env.EXPO_NO_METRO_LAZY,
       asyncRoutes,
@@ -598,17 +657,24 @@ export class MetroBundlerDevServer extends BundlerDevServer {
     request?: ImmutableRequest;
     resolveMetadata?: ResolveMetadataFunction;
   }): Promise<DevServerRenderOptions> {
-    const { exp } = getConfig(this.projectRoot);
+    if (route.generated) {
+      return { params: {}, route: { file: route.file, page: route.page, generated: true } };
+    }
+
     const resolvedLoaderRoute = fromServerManifestRoute(location.pathname, route);
     const params = resolvedLoaderRoute?.params ?? {};
-    const renderOptions: DevServerRenderOptions = { params };
+    const renderOptions: DevServerRenderOptions = {
+      params,
+      route: { file: route.file, page: route.page },
+    };
+    const { exp } = getConfig(this.projectRoot);
+    const isRuntimeSsr = exp.web?.output === 'server';
 
     if (resolveMetadata) {
-      // TODO(@hassankhan): Revisit if we support request-less `generateMetadata()` during SSG
-      if (!request) {
+      if (isRuntimeSsr && !request) {
         throw new CommandError(
           'SSR_STREAMING_REQUEST_REQUIRED',
-          'Invariant violation: development streaming SSR requires a request to resolve metadata.'
+          'Invariant violation: development server rendering requires a request to resolve metadata.'
         );
       }
 
@@ -617,20 +683,19 @@ export class MetroBundlerDevServer extends BundlerDevServer {
           file: route.file,
           page: route.page,
         },
-        request,
+        request: isRuntimeSsr ? request : undefined,
         params,
       });
     }
 
-    const useServerDataLoaders = exp.extra?.router?.unstable_useServerDataLoaders === true;
-    if (!useServerDataLoaders || !resolvedLoaderRoute) {
+    if (!resolvedLoaderRoute) {
       return renderOptions;
     }
 
     const loaderResult = await this.executeServerDataLoaderAsync(
       location,
       resolvedLoaderRoute,
-      request
+      isRuntimeSsr ? request : undefined
     );
 
     if (!loaderResult) {
@@ -638,14 +703,9 @@ export class MetroBundlerDevServer extends BundlerDevServer {
     }
 
     const loaderData = loaderResult instanceof Response ? await loaderResult.json() : loaderResult;
-    const resolvedLoaderKey = resolveLoaderContextKey(
-      resolvedLoaderRoute.contextKey,
-      resolvedLoaderRoute.params
-    );
 
     renderOptions.loader = {
       data: loaderData ?? null,
-      key: resolvedLoaderKey,
     };
 
     return renderOptions;
@@ -689,9 +749,9 @@ export class MetroBundlerDevServer extends BundlerDevServer {
       bytecode: false,
     });
 
-    const isSSREnabled =
-      exp.web?.output === 'server' && exp.extra?.router?.unstable_useServerRendering === true;
+    const isSSREnabled = exp.web?.output === 'server';
     const location = new URL(pathname, this.getDevServerUrlOrAssert());
+    const favicon = getSvgFaviconHref(this.projectRoot, exp) ?? undefined;
 
     if (isSSREnabled) {
       if (!request) {
@@ -702,7 +762,7 @@ export class MetroBundlerDevServer extends BundlerDevServer {
       }
 
       const { getStreamingContent, resolveMetadata } = await this.ssrLoadModule<
-        typeof import('@expo/router-server/build/static/renderStaticContent')
+        typeof import('@expo/router-server/build/server/render')
       >(require.resolve('@expo/router-server/node/render.js'), {
         // Development streaming SSR intentionally stays on the non-RSC server renderer.
         environment: 'node',
@@ -714,8 +774,13 @@ export class MetroBundlerDevServer extends BundlerDevServer {
       const { artifacts: resources } = await this.getStaticResourcesAsync({
         clientBoundaries: [],
       });
-      const { cssHrefs, externalCss, inlineCss } = getStreamingCssAssetsFromSerialAssets(resources);
-      const { loader, metadata } = await this.getDevServerRenderOptionsAsync({
+      const css = getStreamingCssAssetsFromSerialAssets(resources);
+      const {
+        loader,
+        metadata,
+        route: matchedRoute,
+        params,
+      } = await this.getDevServerRenderOptionsAsync({
         location,
         route,
         request,
@@ -726,41 +791,58 @@ export class MetroBundlerDevServer extends BundlerDevServer {
         loader,
         metadata,
         request: request as unknown as Request,
+        route: matchedRoute,
+        params,
         assets: {
-          css: cssHrefs,
-          externalCss,
-          inlineCss,
+          css,
           js: [devBundleUrlPathname],
+          favicon,
         },
       });
 
       return { content };
     }
 
-    const [{ artifacts: resources }, { getStaticContent }, { loader }] = await Promise.all([
+    const [{ artifacts: resources }, { getStreamingContent, resolveMetadata }] = await Promise.all([
       this.getStaticResourcesAsync({ clientBoundaries: [] }),
-      this.ssrLoadModule<typeof import('@expo/router-server/build/static/renderStaticContent')>(
+      this.ssrLoadModule<typeof import('@expo/router-server/build/server/render')>(
         require.resolve('@expo/router-server/node/render.js'),
         {
-          // This must always use the legacy rendering resolution (no `react-server`) because it leverages
-          // the previous React SSG utilities which aren't available in React 19.
           environment: 'node',
           minify: false,
           isExporting,
           platform,
         }
       ),
-      this.getDevServerRenderOptionsAsync({ location, route, request }),
     ]);
 
-    const content = await getStaticContent(location, {
+    const {
+      loader,
+      metadata,
+      route: matchedRoute,
+      params,
+    } = await this.getDevServerRenderOptionsAsync({
+      location,
+      route,
+      request,
+      resolveMetadata,
+    });
+
+    const assets = serialAssetsToStaticContentAssets(resources, {
+      isExporting: false,
+      baseUrl,
+      bundleUrl: devBundleUrlPathname,
+      favicon,
+    });
+
+    const content = await getStreamingContent(location, {
       ...(loader ? { loader } : {}),
+      ...(metadata !== undefined ? { metadata } : {}),
+      route: matchedRoute,
+      params,
+      output: 'static',
       hydrate: env.EXPO_WEB_DEV_HYDRATE,
-      assets: serialAssetsToStaticContentAssets(resources, {
-        isExporting: false,
-        baseUrl,
-        bundleUrl: devBundleUrlPathname,
-      }),
+      assets,
     });
     return {
       content,
@@ -770,6 +852,7 @@ export class MetroBundlerDevServer extends BundlerDevServer {
 
   // Set when the server is started.
   private instanceMetroOptions: Partial<ExpoMetroOptions> = {};
+  private serverOutputExtension: '.js' | '.cjs' = '.js';
 
   private ssrLoadModule: SSRLoadModuleFunc = async (
     filePath,
@@ -784,35 +867,19 @@ export class MetroBundlerDevServer extends BundlerDevServer {
       return this.metro._config.resolver.emptyModulePath;
     };
 
-    const res = await this.ssrLoadModuleContents(filePath ?? getEmptyModulePath(), specificOptions);
-
-    if (
-      // TODO: hot should be a callback function for invalidating the related SSR module.
-      extras.hot &&
-      this.instanceMetroOptions.isExporting !== true
-    ) {
-      // Register SSR HMR
-      const serverRoot = getMetroServerRoot(this.projectRoot);
-      const relativePath = toPosixPath(path.relative(serverRoot, res.filename));
-      const url = new URL(relativePath, this.getDevServerUrlOrAssert());
-      this.setupHmr(url);
-    }
-
-    return evalMetroAndWrapFunctions(
-      this.projectRoot,
-      res.src,
-      res.filename,
-      res.map,
-      specificOptions.isExporting ?? this.instanceMetroOptions.isExporting!
+    const contents = await this.ssrLoadModuleContents(
+      filePath ?? getEmptyModulePath(),
+      specificOptions
     );
+    return contents.evaluate(extras);
   };
 
   private async metroImportAsArtifactsAsync(
     filePath: string,
-    specificOptions: Partial<Omit<ExpoMetroOptions, 'serializerOutput'>> = {}
+    specificOptions: Partial<Omit<ExpoMetroOptions, 'output'>> = {}
   ) {
     const results = await this.ssrLoadModuleContents(filePath, {
-      serializerOutput: 'static',
+      output: 'static',
       ...specificOptions,
     });
 
@@ -832,10 +899,7 @@ export class MetroBundlerDevServer extends BundlerDevServer {
   private async metroLoadModuleContents(
     filePath: string,
     specificOptions: ExpoMetroOptions,
-    extraOptions: {
-      sourceMapUrl?: string;
-      unstable_transformProfile?: TransformProfile;
-    } = {}
+    extraOptions: MetroModuleOptions = {}
   ): Promise<MetroModuleContentsResult> {
     const { baseUrl } = this.instanceMetroOptions;
     assert(baseUrl != null, 'The server must be started before calling metroLoadModuleContents.');
@@ -859,6 +923,12 @@ export class MetroBundlerDevServer extends BundlerDevServer {
       // routerRoot,
       // isExporting,
       ...specificOptions,
+      ...(specificOptions.entryFilename && {
+        output: 'static' as const,
+        includeSourceMaps: !!specificOptions.includeSourceMaps,
+        splitChunks: false,
+        excludeSource: true,
+      }),
     };
 
     const expoBundleOptions = getMetroDirectBundleOptions(opts);
@@ -896,6 +966,7 @@ export class MetroBundlerDevServer extends BundlerDevServer {
     // That's why the defaults were added to match types. It's unclear though if that was correct
     // Maybe the `Server.DEFAULT_BUNDLE_OPTIONS` logic should be hoisted into `getMetroDirectBundleOptions`?
     const results = await this._bundleDirectAsync(resolvedEntryFilePath, {
+      getSourceUrl: extraOptions.getSourceUrl,
       graphOptions: {
         lazy: expoBundleOptions.lazy ?? false,
         shallow: expoBundleOptions.shallow ?? false,
@@ -908,7 +979,7 @@ export class MetroBundlerDevServer extends BundlerDevServer {
         runModule: expoBundleOptions.runModule ?? true,
         sourceUrl: expoBundleOptions.sourceUrl!,
         sourceMapUrl: extraOptions.sourceMapUrl ?? expoBundleOptions.sourceMapUrl!,
-        excludeSource: expoBundleOptions.serializerOptions.excludeSource ?? false,
+        excludeSource: !!expoBundleOptions.serializerOptions.excludeSource,
       },
       transformOptions,
     });
@@ -954,15 +1025,37 @@ export class MetroBundlerDevServer extends BundlerDevServer {
       ...specificOptions,
     };
 
+    if (isServerEnvironment(opts.environment)) {
+      opts.outputExtension ??= this.serverOutputExtension;
+    }
+
     // https://github.com/facebook/metro/blob/2405f2f6c37a1b641cc379b9c733b1eff0c1c2a1/packages/metro/src/lib/parseOptionsFromUrl.js#L55-L87
     const { filename, bundle, map, ...rest } = await this.metroLoadModuleContents(filePath, opts);
-    const scriptContents = wrapBundle(bundle);
-
     return {
       ...rest,
-      src: scriptContents,
+      src: bundle,
       filename,
       map,
+      evaluate: (extras = {}) => {
+        if (
+          // TODO: hot should be a callback function for invalidating the related SSR module.
+          extras.hot &&
+          this.instanceMetroOptions.isExporting !== true
+        ) {
+          // Register SSR HMR
+          const serverRoot = getMetroServerRoot(this.projectRoot);
+          const relativePath = toPosixPath(path.relative(serverRoot, filename));
+          const url = new URL(relativePath, this.getDevServerUrlOrAssert());
+          this.setupHmr(url);
+        }
+        return evalMetroAndWrapFunctions(
+          this.projectRoot,
+          bundle,
+          filename,
+          map,
+          specificOptions.isExporting ?? this.instanceMetroOptions.isExporting!
+        );
+      },
     };
   }
 
@@ -970,13 +1063,10 @@ export class MetroBundlerDevServer extends BundlerDevServer {
     exp: ExpoConfig,
     options: Omit<
       ExpoMetroOptions,
-      'routerRoot' | 'asyncRoutes' | 'isExporting' | 'serializerOutput' | 'environment'
+      'routerRoot' | 'asyncRoutes' | 'isExporting' | 'output' | 'environment'
     >,
     files: ExportAssetMap,
-    extraOptions: {
-      sourceMapUrl?: string;
-      unstable_transformProfile?: TransformProfile;
-    } = {}
+    extraOptions: MetroModuleOptions = {}
   ): Promise<{
     artifacts: SerialAsset[];
     assets: readonly BundleAssetWithFileHashes[];
@@ -993,13 +1083,10 @@ export class MetroBundlerDevServer extends BundlerDevServer {
     exp: ExpoConfig,
     options: Omit<
       ExpoMetroOptions,
-      'baseUrl' | 'routerRoot' | 'asyncRoutes' | 'isExporting' | 'serializerOutput' | 'environment'
+      'baseUrl' | 'routerRoot' | 'asyncRoutes' | 'isExporting' | 'output' | 'environment'
     >,
     files: ExportAssetMap,
-    extraOptions: {
-      sourceMapUrl?: string;
-      unstable_transformProfile?: TransformProfile;
-    } = {}
+    extraOptions: MetroModuleOptions = {}
   ): Promise<{
     artifacts: SerialAsset[];
     assets: readonly BundleAssetWithFileHashes[];
@@ -1028,6 +1115,7 @@ export class MetroBundlerDevServer extends BundlerDevServer {
       {
         platform: options.platform,
         domRoot: options.domRoot,
+        includeSourceMaps: !!options.includeSourceMaps,
       },
       files
     );
@@ -1074,6 +1162,7 @@ export class MetroBundlerDevServer extends BundlerDevServer {
             platform: options.platform,
             domRoot: options.domRoot,
             entryPoints: allKnownReactServerReferences,
+            includeSourceMaps: !!options.includeSourceMaps,
           },
           files
         );
@@ -1108,12 +1197,18 @@ export class MetroBundlerDevServer extends BundlerDevServer {
       // NOTE(cedric): relative module specifiers / IDs should always be POSIX formatted
       toPosixPath(path.relative(serverRoot, boundary))
     );
-    const moduleIdToSplitBundle = (
-      bundle.artifacts
-        .map((artifact) => artifact?.metadata?.paths && Object.values(artifact.metadata.paths))
-        .filter(Boolean)
-        .flat() as Record<string, string>[]
-    ).reduce((acc, paths) => ({ ...acc, ...paths }), {});
+    const moduleIdToSplitBundle: Record<string, string | undefined> = {};
+    for (const artifact of bundle.artifacts) {
+      for (const paths of Object.values(artifact.metadata.paths ?? {})) {
+        for (const [moduleId, value] of Object.entries(paths)) {
+          assert(
+            value === undefined || typeof value === 'string',
+            'RSC async paths must remain scalar.'
+          );
+          moduleIdToSplitBundle[moduleId] = value;
+        }
+      }
+    }
 
     debugEvent('ssr_manifest', { boundaryCount: clientBoundariesAsOpaqueIds.length });
 
@@ -1150,7 +1245,8 @@ export class MetroBundlerDevServer extends BundlerDevServer {
     );
 
     // Save the SSR manifest so we can perform more replacements in the server renderer and with server actions.
-    files.set(`_expo/rsc/${options.platform}/ssr-manifest.js`, {
+    const manifestFilename = `_expo/rsc/${options.platform}/ssr-manifest${this.serverOutputExtension}`;
+    files.set(manifestFilename, {
       targetDomain: 'server',
       contents:
         'module.exports = ' +
@@ -1172,12 +1268,9 @@ export class MetroBundlerDevServer extends BundlerDevServer {
   async legacySinglePageExportBundleAsync(
     options: Omit<
       ExpoMetroOptions,
-      'routerRoot' | 'asyncRoutes' | 'isExporting' | 'serializerOutput' | 'environment' | 'hosted'
+      'routerRoot' | 'asyncRoutes' | 'isExporting' | 'output' | 'environment' | 'hosted'
     >,
-    extraOptions: {
-      sourceMapUrl?: string;
-      unstable_transformProfile?: TransformProfile;
-    } = {}
+    extraOptions: MetroModuleOptions = {}
   ): Promise<{ artifacts: SerialAsset[]; assets: readonly BundleAssetWithFileHashes[] }> {
     const { baseUrl, routerRoot, isExporting } = this.instanceMetroOptions;
     assert(options.mainModuleName != null, 'mainModuleName must be provided in options.');
@@ -1193,7 +1286,7 @@ export class MetroBundlerDevServer extends BundlerDevServer {
       isExporting,
       ...options,
       environment: 'client',
-      serializerOutput: 'static',
+      output: 'static',
     };
 
     // https://github.com/facebook/metro/blob/2405f2f6c37a1b641cc379b9c733b1eff0c1c2a1/packages/metro/src/lib/parseOptionsFromUrl.js#L55-L87
@@ -1256,8 +1349,9 @@ export class MetroBundlerDevServer extends BundlerDevServer {
     this.isReactServerComponentsEnabled = isReactServerComponentsEnabled;
     this.isReactServerRoutesEnabled = !!exp.experiments?.reactServerComponentRoutes;
 
-    const useServerRendering = ['static', 'server'].includes(exp.web?.output ?? '');
-    const hasApiRoutes = isReactServerComponentsEnabled || exp.web?.output === 'server';
+    const useServerRendering =
+      isExpoRouterApp(config.pkg) && ['static', 'server'].includes(exp.web?.output ?? '');
+    const hasApiRoutes = isReactServerComponentsEnabled || isApiRoutesEnabled(exp);
     const baseUrl = getBaseUrlFromExpoConfig(exp);
     const asyncRoutes = getAsyncRoutesFromExpoConfig(exp, options.mode ?? 'development', 'web');
     const routerRoot = getRouterDirectoryModuleIdWithManifest(this.projectRoot, exp);
@@ -1282,7 +1376,9 @@ export class MetroBundlerDevServer extends BundlerDevServer {
       );
     }
 
+    this.serverOutputExtension = config.pkg.type === 'module' ? '.cjs' : '.js';
     const instanceMetroOptions = {
+      chunkingStrategy: getChunkingStrategyFromExpoConfig(exp),
       isExporting: !!options.isExporting,
       baseUrl,
       mode,
@@ -1295,7 +1391,7 @@ export class MetroBundlerDevServer extends BundlerDevServer {
     this.instanceMetroOptions = instanceMetroOptions;
 
     const parsedOptions = {
-      host: options.location.hostType === 'localhost' ? 'localhost' : undefined,
+      host: options.location.hostType === 'localhost' ? '127.0.0.1' : undefined,
       port: this.getPort(),
       maxWorkers: options.maxWorkers,
       resetCache: options.resetDevServer,
@@ -1314,7 +1410,7 @@ export class MetroBundlerDevServer extends BundlerDevServer {
       exporting: !!options.isExporting,
     });
 
-    const { metro, hmrServer, address, server, middleware, messageSocket } =
+    const { metro, hmrServer, address, server, middleware, messageSocket, reporter } =
       await instantiateMetroAsync(this, parsedOptions, {
         isExporting: !!options.isExporting,
         exp,
@@ -1354,11 +1450,11 @@ export class MetroBundlerDevServer extends BundlerDevServer {
           if (runtime === 'custom') {
             return this.urlCreator?.constructDevClientUrl({ forwarded });
           } else {
-            return this.urlCreator?.constructUrl({
+            return this.urlCreator?.constructExpoGoUrl(
+              { forwarded },
               // Expo Go maps the `exps` scheme to HTTPS, which `exp` can't express.
-              scheme: forwarded?.protocol === 'https' ? 'exps' : 'exp',
-              forwarded,
-            });
+              forwarded?.protocol === 'https' ? 'exps' : 'exp'
+            );
           }
         },
       });
@@ -1407,16 +1503,16 @@ export class MetroBundlerDevServer extends BundlerDevServer {
       });
       middleware.use(openMiddleware.getHandler());
 
+      // NOTE: Optional is to accommodate mocks in tests
+      const serverRoot = metro._config?.server?.unstable_serverRoot ?? this.projectRoot;
+
       const domComponentRenderer = createDomComponentsMiddleware(
-        { projectRoot: this.projectRoot },
+        { projectRoot: this.projectRoot, serverRoot },
         instanceMetroOptions
       );
       // Add support for DOM components.
       // TODO: Maybe put behind a flag for now?
       middleware.use(domComponentRenderer);
-
-      // NOTE: Optional is to accommodate mocks in tests
-      const serverRoot = metro._config?.server?.unstable_serverRoot ?? this.projectRoot;
 
       middleware.use(
         new CreateFileMiddleware({
@@ -1459,7 +1555,9 @@ export class MetroBundlerDevServer extends BundlerDevServer {
             metro,
             server,
           },
-          ({ changes }) => {
+          ({ changes, rootDir }) => {
+            this.invalidateLoaderDataForFileChanges({ changes, rootDir });
+
             if (hasApiRoutes) {
               // NOTE(EvanBacon): We aren't sure what files the API routes are using so we'll just invalidate
               // aggressively to ensure we always have the latest. The only caching we really get here is for
@@ -1473,7 +1571,7 @@ export class MetroBundlerDevServer extends BundlerDevServer {
                   // If the user did not delete a file that matches the Expo Router API Route convention, then we should warn that
                   // API Routes are not enabled in the project.
                   // Ensure the file is in the project's routes directory to prevent false positives in monorepos.
-                  change[0].startsWith(appDir) &&
+                  isPathInside(path.resolve(rootDir, change[0]), appDir) &&
                   isApiRouteConvention(change[0])
                 ) {
                   warnInvalidWebOutput();
@@ -1488,10 +1586,12 @@ export class MetroBundlerDevServer extends BundlerDevServer {
       if (isReactServerComponentsEnabled) {
         this.bindRSCDevModuleInjectionHandler();
         const rscMiddleware = createServerComponentsMiddleware(this.projectRoot, {
+          outputExtension: this.serverOutputExtension,
           instanceMetroOptions: this.instanceMetroOptions,
           rscPath: '/_flight',
           ssrLoadModule: this.ssrLoadModule.bind(this),
           ssrLoadModuleArtifacts: this.metroImportAsArtifactsAsync.bind(this),
+          ssrLoadModuleContents: this.ssrLoadModuleContents.bind(this),
           useClientRouter: isReactServerActionsOnlyEnabled,
           createModuleId: metro._createModuleId.bind(metro),
           routerOptions,
@@ -1526,9 +1626,7 @@ export class MetroBundlerDevServer extends BundlerDevServer {
                 }
                 // Only pass the request in SSR mode (server output with SSR enabled).
                 // In static mode, loaders should not receive request data.
-                const isSSREnabled =
-                  exp.web?.output === 'server' &&
-                  exp.extra?.router?.unstable_useServerRendering === true;
+                const isSSREnabled = exp.web?.output === 'server';
                 return this.executeServerDataLoaderAsync(
                   url,
                   resolvedLoaderRoute,
@@ -1563,10 +1661,12 @@ export class MetroBundlerDevServer extends BundlerDevServer {
       if (isReactServerComponentsEnabled) {
         this.bindRSCDevModuleInjectionHandler();
         const rscMiddleware = createServerComponentsMiddleware(this.projectRoot, {
+          outputExtension: this.serverOutputExtension,
           instanceMetroOptions: this.instanceMetroOptions,
           rscPath: '/_flight',
           ssrLoadModule: this.ssrLoadModule.bind(this),
           ssrLoadModuleArtifacts: this.metroImportAsArtifactsAsync.bind(this),
+          ssrLoadModuleContents: this.ssrLoadModuleContents.bind(this),
           useClientRouter: isReactServerActionsOnlyEnabled,
           createModuleId: metro._createModuleId.bind(metro),
           routerOptions,
@@ -1581,18 +1681,16 @@ export class MetroBundlerDevServer extends BundlerDevServer {
       return originalClose((err?: Error) => {
         this.instance = null;
         this.metro = null;
+        this.terminalReporter = null;
         this.hmrServer = null;
         this.ssrHmrClients = new Map();
-        for (const unlisten of this.loaderGraphListeners.values()) {
-          unlisten();
-        }
-        this.loaderGraphListeners.clear();
-        this.pendingLoaderInvalidationChangeIds.clear();
+        this.loaderGraphs.clear();
         callback?.(err);
       });
     };
 
     this.metro = metro;
+    this.terminalReporter = reporter;
     this.hmrServer = hmrServer;
     return {
       server,
@@ -1654,7 +1752,7 @@ export class MetroBundlerDevServer extends BundlerDevServer {
             // NOTE: We throw away the updates and instead simply send a trigger to the client to re-fetch the server route.
             if (!isInitialUpdate && hasUpdate) {
               // Clear all SSR modules before sending the reload event. This ensures that the next event will rebuild the in-memory state from scratch.
-              if (typeof globalThis.__c === 'function') globalThis.__c();
+              this.clearServerModules();
 
               const allModuleIds = new Set(
                 [...added, ...modified].map((m) => m.module[0]).concat(deleted)
@@ -1747,6 +1845,13 @@ export class MetroBundlerDevServer extends BundlerDevServer {
     });
   }
 
+  public setTerminalMenu(message: string | null): void {
+    this.terminalReporter?.update(
+      message == null
+        ? { type: 'unstable_server_menu_cleared' }
+        : { type: 'unstable_server_menu_updated', message }
+    );
+  }
   public async startTypeScriptServices() {
     return startTypescriptTypeGenerationAsync({
       server: this.instance?.server,
@@ -1756,7 +1861,11 @@ export class MetroBundlerDevServer extends BundlerDevServer {
   }
 
   protected getConfigModuleIds(): string[] {
-    return ['./metro.config.js', './metro.config.json', './rn-cli.config.js'];
+    // Keep in sync with `configExtensions` in `@expo/metro-config/src/config/resolveMetroUserConfig.ts`.
+    const extensions = ['.js', '.cjs', '.mjs', '.json', '.ts', '.cts', '.mts'];
+    return ['./metro.config', './.config/metro'].flatMap((name) =>
+      extensions.map((extension) => name + extension)
+    );
   }
 
   // API Routes
@@ -1766,10 +1875,15 @@ export class MetroBundlerDevServer extends BundlerDevServer {
   // Bundle the API Route with Metro and return the string contents to be evaluated in the server.
   private async bundleApiRoute(
     filePath: string,
-    { platform }: { platform: string }
+    {
+      platform,
+      entryFilename,
+      includeSourceMaps,
+    }: Pick<ExpoMetroOptions, 'platform' | 'entryFilename' | 'includeSourceMaps'>
   ): Promise<SSRModuleContentsResult | null | undefined> {
-    if (this.pendingRouteOperations.has(filePath)) {
-      return this.pendingRouteOperations.get(filePath);
+    const cacheKey = JSON.stringify([filePath, platform, entryFilename, includeSourceMaps]);
+    if (this.pendingRouteOperations.has(cacheKey)) {
+      return this.pendingRouteOperations.get(cacheKey);
     }
     const bundleAsync = async (): Promise<SSRModuleContentsResult> => {
       try {
@@ -1780,6 +1894,8 @@ export class MetroBundlerDevServer extends BundlerDevServer {
         return await this.ssrLoadModuleContents(filePath, {
           isExporting: this.instanceMetroOptions.isExporting,
           platform,
+          entryFilename,
+          includeSourceMaps,
         });
       } catch (error: any) {
         const appDir = this.instanceMetroOptions?.routerRoot
@@ -1794,18 +1910,15 @@ export class MetroBundlerDevServer extends BundlerDevServer {
           chalk`Failed to bundle API Route: {bold ${relativePath}}\n\n` + error.message
         );
 
-        for (const key in error) {
-          err[key] = error[key];
-        }
+        // Preserve symbol flags as well as the bundler's error details.
+        Object.assign(err, error);
 
         throw err;
-      } finally {
-        // pendingRouteOperations.delete(filepath);
       }
     };
     const route = bundleAsync();
 
-    this.pendingRouteOperations.set(filePath, route);
+    this.pendingRouteOperations.set(cacheKey, route);
     return route;
   }
 
@@ -1859,8 +1972,6 @@ export class MetroBundlerDevServer extends BundlerDevServer {
    *
    * This function is used during development and production builds, and **must** receive a valid
    * matched route.
-   *
-   * @experimental
    */
   async executeServerDataLoaderAsync(
     location: URL,
@@ -1868,34 +1979,43 @@ export class MetroBundlerDevServer extends BundlerDevServer {
     // The `request` object is only available when using SSR
     request?: ImmutableRequest
   ): Promise<Response | undefined> {
-    const { exp } = getConfig(this.projectRoot);
-    const { unstable_useServerDataLoaders, unstable_useServerRendering } = exp.extra?.router;
+    return this.executeLoaderModuleAsync(
+      location,
+      route,
+      this.loadLoaderModuleAsync(route.file),
+      request
+    );
+  }
 
-    if (!unstable_useServerDataLoaders) {
-      throw new CommandError(
-        'LOADERS_NOT_ENABLED',
-        'Server data loaders are not enabled. Add `unstable_useServerDataLoaders` to your `expo-router` plugin config.'
-      );
-    }
-
+  private loadLoaderModuleAsync(file: string): Promise<LoaderRouteModule> {
     const { routerRoot } = this.instanceMetroOptions;
     assert(
       routerRoot != null,
       'The server must be started before calling executeRouteLoaderAsync.'
     );
 
+    const appDir = path.join(this.projectRoot, routerRoot);
+    let modulePath = path.isAbsolute(file) ? file : path.join(appDir, file);
+    modulePath = modulePath.replace(/\.(js|ts)x?$/, '');
+
+    return this.ssrLoadModule<LoaderRouteModule>(modulePath, {
+      environment: 'node',
+      isLoaderBundle: true,
+    });
+  }
+
+  private async executeLoaderModuleAsync(
+    location: URL,
+    route: ResolvedLoaderRoute,
+    pendingRouteModule: Promise<LoaderRouteModule>,
+    request?: ImmutableRequest
+  ): Promise<Response | undefined> {
+    const { exp } = getConfig(this.projectRoot);
+
     try {
       debugEvent('loader_route_matched', { pathname: location.pathname, file: route.file });
 
-      const appDir = path.join(this.projectRoot, routerRoot);
-      let modulePath = route.file;
-      modulePath = path.isAbsolute(modulePath) ? modulePath : path.join(appDir, modulePath);
-      modulePath = modulePath.replace(/\.(js|ts)x?$/, '');
-
-      const routeModule = await this.ssrLoadModule<any>(modulePath, {
-        environment: 'node',
-        isLoaderBundle: true,
-      });
+      const routeModule = await pendingRouteModule;
 
       if (routeModule.loader) {
         const maybeResponse = await routeModule.loader(request, route.params);
@@ -1904,7 +2024,7 @@ export class MetroBundlerDevServer extends BundlerDevServer {
         let headers: Headers | undefined;
         if (maybeResponse instanceof Response) {
           // In SSR, preserve `Response` from the loader
-          if (exp.web?.output === 'server' && unstable_useServerRendering) {
+          if (exp.web?.output === 'server') {
             return maybeResponse;
           }
 
@@ -1926,9 +2046,15 @@ export class MetroBundlerDevServer extends BundlerDevServer {
 
       return undefined;
     } catch (error: any) {
-      throw new CommandError(
-        'LOADER_EXECUTION_FAILED',
-        `Failed to execute loader for route "${location.pathname}": ${error.message}`
+      throw Object.assign(
+        new CommandError(
+          'LOADER_EXECUTION_FAILED',
+          `Failed to execute loader for route "${location.pathname}": ${error.message}`
+        ),
+        {
+          [IS_METRO_BUNDLE_ERROR_SYMBOL]: error[IS_METRO_BUNDLE_ERROR_SYMBOL],
+          [HAS_LOGGED_SYMBOL]: error[HAS_LOGGED_SYMBOL],
+        }
       );
     }
   }
@@ -1938,7 +2064,11 @@ export class MetroBundlerDevServer extends BundlerDevServer {
    */
   private async bundleLoader(
     filePath: string,
-    { platform }: { platform: string }
+    {
+      platform,
+      entryFilename,
+      includeSourceMaps,
+    }: Pick<ExpoMetroOptions, 'platform' | 'entryFilename' | 'includeSourceMaps'>
   ): Promise<SSRModuleContentsResult> {
     try {
       return await this.ssrLoadModuleContents(filePath, {
@@ -1946,15 +2076,23 @@ export class MetroBundlerDevServer extends BundlerDevServer {
         platform,
         environment: 'node',
         isLoaderBundle: true,
+        entryFilename,
+        includeSourceMaps,
       });
     } catch (error: any) {
       debugEvent('loader_bundle_failed', {
         path: filePath,
         error: debugEvent.error(error as Error),
       });
-      throw new CommandError(
-        'LOADER_BUNDLE',
-        chalk`Failed to bundle loader: {bold ${filePath}}\n\n` + error.message
+      throw Object.assign(
+        new CommandError(
+          'LOADER_BUNDLE',
+          chalk`Failed to bundle loader: {bold ${filePath}}\n\n` + error.message
+        ),
+        {
+          [IS_METRO_BUNDLE_ERROR_SYMBOL]: error[IS_METRO_BUNDLE_ERROR_SYMBOL],
+          [HAS_LOGGED_SYMBOL]: error[HAS_LOGGED_SYMBOL],
+        }
       );
     }
   }
@@ -2002,62 +2140,60 @@ export class MetroBundlerDevServer extends BundlerDevServer {
     this.registerSsrHmrAsync(url.toString(), onReload);
   }
 
-  // Subscribe to a loader bundle's Metro graph so we can broadcast `loader-invalidate` and
-  // drop the SSR module eval cache when the loader's dependency graph is dirtied. This avoids
-  // the full-page reload the old stub used and keeps client state across loader edits.
-  private setupLoaderGraphListener(
+  private recordLoaderGraph(
     graphId: string,
     resolvedEntryFilePath: string,
     graph: GraphRevision['graph']
   ) {
-    if (this.loaderGraphListeners.has(graphId) || !this.metro) {
-      return;
-    }
-
-    const deltaBundler = this.metro.getBundler().getDeltaBundler();
-    // Metro's public type for `listen()` declares the callback as `() => Promise<void>`, but at
-    // runtime DeltaCalculator emits `{ logger, changeId }`. Cast through a narrow local type so
-    // we can dedupe shared file-change events across multiple loader graphs.
-    type DeltaChangeEvent = { changeId?: string };
-    const onChange = async (changeEvent?: DeltaChangeEvent) => {
-      debugEvent('loader_graph_changed', { path: resolvedEntryFilePath });
-
-      if (!this.shouldBroadcastLoaderInvalidation(changeEvent?.changeId)) {
-        return;
-      }
-
-      if (typeof globalThis.__c === 'function') {
-        globalThis.__c();
-      }
-
-      this.broadcastMessage('sendDevCommand', {
-        name: 'loader-invalidate',
-        data: { scope: 'all' },
-      });
-    };
-
-    const unlisten = deltaBundler.listen(graph, onChange as () => Promise<void>);
-    this.loaderGraphListeners.set(graphId, unlisten);
+    this.loaderGraphs.set(graphId, { entryFilePath: resolvedEntryFilePath, graph });
   }
 
-  private shouldBroadcastLoaderInvalidation(changeId?: string) {
-    if (!changeId) {
-      return true;
+  private markLoaderBuildFailed(resolvedEntryFilePath: string) {
+    for (const loaderGraph of this.loaderGraphs.values()) {
+      if (loaderGraph.entryFilePath === resolvedEntryFilePath) {
+        loaderGraph.hasFailedBuild = true;
+      }
+    }
+  }
+
+  // Approximates the file checks of Metro's `DeltaCalculator`, so that no graph build is needed.
+  private invalidateLoaderDataForFileChanges({
+    changes,
+    rootDir,
+  }: Pick<ChangeEvent, 'changes' | 'rootDir'>) {
+    const changedFiles = [...changes.addedFiles, ...changes.modifiedFiles, ...changes.removedFiles];
+    const changedFilePaths = changedFiles.map(([canonicalPath]) =>
+      path.join(rootDir, canonicalPath)
+    );
+    const addedFilePaths = [...changes.addedFiles].map(([canonicalPath]) =>
+      path.join(rootDir, canonicalPath)
+    );
+    const resetsGraphs = changedFiles.some(
+      ([canonicalPath, metadata]) =>
+        metadata.isSymlink || path.basename(canonicalPath) === 'package.json'
+    );
+
+    const changedLoaderGraphs = [...this.loaderGraphs.values()].filter(
+      ({ graph, hasFailedBuild }) =>
+        hasLoaderExport(graph) &&
+        (hasFailedBuild ||
+          resetsGraphs ||
+          changedFilePaths.some((filePath) => graph.dependencies.has(filePath)) ||
+          addedFilePaths.some((filePath) => hasRequireContextMatch(graph, filePath)))
+    );
+    if (!changedLoaderGraphs.length) {
+      return;
+    }
+    for (const { entryFilePath } of changedLoaderGraphs) {
+      debugEvent('loader_graph_changed', { path: entryFilePath });
     }
 
-    if (this.pendingLoaderInvalidationChangeIds.has(changeId)) {
-      return false;
-    }
+    this.clearServerModules();
 
-    this.pendingLoaderInvalidationChangeIds.add(changeId);
-    // All listeners for a single filesystem change are dispatched synchronously from one
-    // DeltaCalculator EventEmitter.emit(), so dedupe collisions resolve within microseconds.
-    // The timeout exists only to bound memory: without it, this Set would accumulate one entry
-    // per change for the lifetime of the dev server.
-    setTimeout(() => {
-      this.pendingLoaderInvalidationChangeIds.delete(changeId);
-    }, 500);
-    return true;
+    this.broadcastMessage('sendDevCommand', {
+      name: 'loader-invalidate',
+      data: { scope: 'all' },
+    });
   }
 
   // Direct Metro access
@@ -2066,18 +2202,18 @@ export class MetroBundlerDevServer extends BundlerDevServer {
   private async _bundleDirectAsync(
     resolvedEntryFilePath: string,
     {
+      getSourceUrl,
       transformOptions,
       resolverOptions,
       graphOptions,
       serializerOptions,
-    }: {
+    }: Pick<MetroSerializerOptions, 'getSourceUrl'> & {
       transformOptions: TransformInputOptions;
       resolverOptions: {
         customResolverOptions: CustomResolverOptions;
         dev: boolean;
       };
-      serializerOptions: {
-        output?: 'string' | ({} & string);
+      serializerOptions: SerializerOptions & {
         modulesOnly: boolean;
         runModule: boolean;
         sourceMapUrl: string;
@@ -2093,6 +2229,8 @@ export class MetroBundlerDevServer extends BundlerDevServer {
   ): Promise<BundleDirectResult> {
     assert(this.metro, 'Metro server must be running to bundle directly.');
     const config = this.metro._config;
+    const environment = transformOptions.customTransformOptions?.environment;
+    const isServer = environment === 'node' || environment === 'react-server';
     const buildNumber = this.metro.getNewBuildNumber();
     const bundlePerfLogger = config.unstable_perfLoggerFactory?.('BUNDLING_REQUEST', {
       key: buildNumber,
@@ -2134,6 +2272,11 @@ export class MetroBundlerDevServer extends BundlerDevServer {
       type: 'bundle_build_started',
     });
 
+    const isDevLoaderBundle =
+      !this.instanceMetroOptions.isExporting &&
+      transformOptions.dev !== false &&
+      transformOptions.customTransformOptions?.isLoaderBundle === 'true';
+
     try {
       let delta: DeltaResult;
       let revision: GraphRevision;
@@ -2141,7 +2284,7 @@ export class MetroBundlerDevServer extends BundlerDevServer {
       try {
         // TODO: Some bug in Metro/RSC causes this to break when changing imports in server components.
         // We should resolve the bug because it results in ~6x faster bundling to reuse the graph revision.
-        if (transformOptions.customTransformOptions?.environment === 'react-server') {
+        if (environment === 'react-server') {
           const props = await this.metro.getBundler().initializeGraph(
             // NOTE: Using absolute path instead of relative input path is a breaking change.
             // entryFile,
@@ -2177,17 +2320,16 @@ export class MetroBundlerDevServer extends BundlerDevServer {
           revision = props.revision;
         }
       } catch (error) {
+        if (isDevLoaderBundle) {
+          this.markLoaderBuildFailed(resolvedEntryFilePath);
+        }
         attachImportStackToRootMessage(error);
         dropStackIfContainsCodeFrame(error);
         throw error;
       }
 
-      if (
-        !this.instanceMetroOptions.isExporting &&
-        transformOptions.dev !== false &&
-        transformOptions.customTransformOptions?.isLoaderBundle === 'true'
-      ) {
-        this.setupLoaderGraphListener(revision.graphId, resolvedEntryFilePath, revision.graph);
+      if (isDevLoaderBundle) {
+        this.recordLoaderGraph(revision.graphId, resolvedEntryFilePath, revision.graph);
       }
 
       bundlePerfLogger?.annotate({
@@ -2226,15 +2368,21 @@ export class MetroBundlerDevServer extends BundlerDevServer {
         ),
         runModule: serializerOptions.runModule,
         sourceMapUrl: serializerOptions.sourceMapUrl,
+        getSourceUrl,
         sourceUrl: serializerOptions.sourceUrl,
         inlineSourceMap: serializerOptions.inlineSourceMap,
         serverRoot: config.server.unstable_serverRoot ?? config.projectRoot,
         shouldAddToIgnoreList,
+        reservedString: RESERVED_STRING,
 
         // TODO(@kitten): This is incoherently typed. The target should be typed to accept this coherently
         // but we have no type overrides or a proper type chain for this
         serializerOptions,
       };
+
+      if (isServer) {
+        options.getRunModuleStatement = getServerRunModuleStatement(resolvedEntryFilePath, options);
+      }
 
       // TODO(@kitten): Yearns for a refactor. The typings here were and are questionable
       const bundle = await serializer(
@@ -2246,54 +2394,54 @@ export class MetroBundlerDevServer extends BundlerDevServer {
         options
       );
 
-      this.metro._reporter.update({
-        buildID: getBuildID(buildNumber),
-        type: 'bundle_build_done',
-      });
-
       bundlePerfLogger?.point('serializingBundle_end');
 
       let bundleCode: string | null = null;
       let bundleMap: string | null = null;
+      let exportResources: Pick<BundleDirectResult, 'artifacts' | 'assets'> | undefined;
+      let metadata: ModuleReferences | undefined;
 
       if (serializerOptions.output === 'static') {
+        const result = isServer
+          ? await serializeServerBundleAsync(
+              bundle,
+              resolvedEntryFilePath,
+              revision.prepend,
+              revision.graph,
+              options,
+              config
+            )
+          : bundle;
+        let parsed;
         try {
-          const parsed = typeof bundle === 'string' ? JSON.parse(bundle) : bundle;
-
+          parsed = typeof result === 'string' ? JSON.parse(result) : result;
           assert(
-            'artifacts' in parsed && Array.isArray(parsed.artifacts),
+            parsed != null && typeof parsed === 'object' && Array.isArray(parsed.artifacts),
             'Expected serializer to return an object with key artifacts to contain an array of serial assets.'
           );
-
-          const artifacts = parsed.artifacts as SerialAsset[];
-          const assets = parsed.assets;
-
-          const bundleCode = artifacts.find((asset) => asset.type === 'js');
-          const bundleMap = artifacts.find((asset) => asset.type === 'map')?.source ?? '';
-
-          return {
-            numModifiedFiles: delta.reset
-              ? delta.added.size + revision.prepend.length
-              : delta.added.size + delta.modified.size + delta.deleted.size,
-            lastModifiedDate: revision.date,
-            nextRevId: revision.id,
-            bundle: bundleCode!.source,
-            map: bundleMap,
-            artifacts,
-            assets,
-          };
         } catch (error: any) {
           throw new Error(
             'Serializer did not return expected format. The project copy of `expo/metro-config` may be out of date. Error: ' +
               error.message
           );
         }
-      }
 
-      if (typeof bundle === 'string') {
+        const artifacts = parsed.artifacts as SerialAsset[];
+        const assets = parsed.assets;
+        const entry = isServer
+          ? getServerEntryArtifact(artifacts)
+          : artifacts.find((asset) => asset.type === 'js');
+        bundleCode = entry!.source;
+        bundleMap =
+          artifacts.find(
+            (asset) => asset.type === 'map' && asset.filename === entry!.filename + '.map'
+          )?.source ?? '';
+        exportResources = { artifacts, assets };
+      } else if (typeof bundle === 'string') {
         bundleCode = bundle;
 
-        // Create the source map in a second pass...
+        // Legacy string serializers omit the map, so recover it from the graph. Expo's serializer
+        // returns its finished map with the bundle and does not need this compatibility path.
         let { prepend, graph } = revision;
         if (serializerOptions.modulesOnly) {
           prepend = [];
@@ -2307,6 +2455,8 @@ export class MetroBundlerDevServer extends BundlerDevServer {
           ],
           {
             excludeSource: serializerOptions.excludeSource,
+            flatten: isServer,
+            getSourceUrl,
             processModuleFilter: config.serializer.processModuleFilter,
             shouldAddToIgnoreList,
           }
@@ -2314,9 +2464,14 @@ export class MetroBundlerDevServer extends BundlerDevServer {
       } else {
         bundleCode = bundle.code;
         bundleMap = bundle.map;
+        metadata = (bundle as { metadata?: ModuleReferences }).metadata;
+      }
+      if (serializerOptions.output !== 'static') {
+        // Serializers that wrap Expo's may drop its metadata, so recover it from the graph.
+        metadata ??= getModuleReferences(revision.graph.dependencies.values(), isServer);
       }
 
-      return {
+      const result = {
         numModifiedFiles: delta.reset
           ? delta.added.size + revision.prepend.length
           : delta.added.size + delta.modified.size + delta.deleted.size,
@@ -2324,7 +2479,14 @@ export class MetroBundlerDevServer extends BundlerDevServer {
         nextRevId: revision.id,
         bundle: bundleCode,
         map: bundleMap,
+        metadata,
+        ...exportResources,
       };
+      this.metro._reporter.update({
+        buildID: getBuildID(buildNumber),
+        type: 'bundle_build_done',
+      });
+      return result;
     } catch (error: any) {
       // Mark the error so we know how to format and return it later.
       if (error) {
@@ -2335,6 +2497,7 @@ export class MetroBundlerDevServer extends BundlerDevServer {
         buildID: getBuildID(buildNumber),
         type: 'bundle_build_failed',
       });
+      this.metro._reporter.update({ type: 'bundling_error', error });
 
       throw error;
     }
@@ -2378,6 +2541,18 @@ export class MetroBundlerDevServer extends BundlerDevServer {
     return this.metro.getBundler().getRevisionByGraphId(graphId);
   }
 
+  /**
+   * Clear the module registry that server bundles share in this process, so that the next server
+   * bundle evaluated rebuilds its modules.
+   */
+  private clearServerModules() {
+    const globalPrefix = this.metro?._config.transformer.globalPrefix ?? '';
+    const clear = (globalThis as Record<string, unknown>)[`${globalPrefix}__c`];
+    if (typeof clear === 'function') {
+      clear();
+    }
+  }
+
   private async resolveRelativePathAsync(
     moduleId: string,
     {
@@ -2400,43 +2575,55 @@ export class MetroBundlerDevServer extends BundlerDevServer {
   }
 }
 
-function getBuildID(buildNumber: number): string {
-  return buildNumber.toString(36);
+function hasLoaderExport(graph: GraphRevision['graph']): boolean {
+  for (const entryPoint of graph.entryPoints) {
+    const outputs = graph.dependencies.get(entryPoint)?.output;
+    if (
+      outputs?.some(
+        (output) =>
+          typeof (output.data as { loaderReference?: unknown } | null)?.loaderReference === 'string'
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
-function wrapBundle(str: string) {
-  // Skip the metro runtime so debugging is a bit easier.
-  // Replace the __r() call with an export statement.
-  // Use gm to apply to the last require line. This is needed when the bundle has side-effects.
-  return str.replace(/^(__r\(.*\);)$/gm, 'module.exports = $1');
+function hasRequireContextMatch(graph: GraphRevision['graph'], addedFilePath: string): boolean {
+  const contextModulePaths = new Set<string>();
+  graph.markModifiedContextModules(addedFilePath, contextModulePaths);
+  return contextModulePaths.size > 0;
+}
+
+function getBuildID(buildNumber: number): string {
+  return buildNumber.toString(36);
 }
 
 function unique<T>(array: T[]): T[] {
   return Array.from(new Set(array));
 }
 
-function getStreamingCssAssetsFromSerialAssets(resources: SerialAsset[]): {
-  cssHrefs: string[];
-  externalCss: NonNullable<GetStreamingContentOptions['assets']>['externalCss'];
-  inlineCss: NonNullable<GetStreamingContentOptions['assets']>['inlineCss'];
-} {
-  const cssHrefs: string[] = [];
-  const externalCss: NonNullable<GetStreamingContentOptions['assets']>['externalCss'] = [];
-  const inlineCss: NonNullable<GetStreamingContentOptions['assets']>['inlineCss'] = [];
+function getStreamingCssAssetsFromSerialAssets(
+  resources: SerialAsset[]
+): NonNullable<GetStreamingContentOptions['assets']>['css'] {
+  const css: NonNullable<GetStreamingContentOptions['assets']>['css'] = [];
 
   for (const asset of resources) {
     if (asset.type === 'css') {
-      inlineCss.push({
+      css.push({
+        type: 'inline',
         source: asset.source,
         hmrId: asset.metadata.hmrId,
       });
     } else if (asset.type === 'css-external') {
-      externalCss.push({
+      css.push({
+        type: 'external',
         href: asset.filename,
         media: asset.metadata.media,
       });
     }
   }
 
-  return { cssHrefs, externalCss, inlineCss };
+  return css;
 }

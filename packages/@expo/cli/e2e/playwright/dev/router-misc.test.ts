@@ -67,6 +67,27 @@ test.describe(inputDir, () => {
     expect(pageErrors.all).toEqual([]);
   });
 
+  test('in-page anchor links create a history entry the router can traverse', async ({ page }) => {
+    const pageErrors = pageCollectErrors(page);
+
+    await page.goto(new URL('/hash-support', expoStart.url).href);
+    await expect(page.locator('[data-testid="hash"]')).toHaveText('');
+
+    await page.locator('[data-testid="anchor-link"]').click();
+    await expect(page.locator('[data-testid="hash"]')).toHaveText('anchor');
+    await expect(page).toHaveURL(new URL('/hash-support#anchor', expoStart.url).href);
+
+    await page.goBack();
+    await expect(page.locator('[data-testid="hash"]')).toHaveText('');
+    await expect(page).toHaveURL(new URL('/hash-support', expoStart.url).href);
+
+    await page.goForward();
+    await expect(page.locator('[data-testid="hash"]')).toHaveText('anchor');
+    await expect(page).toHaveURL(new URL('/hash-support#anchor', expoStart.url).href);
+
+    expect(pageErrors.all).toEqual([]);
+  });
+
   test('url hash stays when setting other params', async ({ page }) => {
     console.log('Server running:', expoStart.url);
     await expoStart.fetchAsync('/');
@@ -160,6 +181,25 @@ test.describe(inputDir, () => {
       // Go back again, should still be on the 404 page
       await page.goForward();
       await expect(page.locator('body')).toContainText('Unmatched Route');
+    });
+    test('"Go back" on the 404 page works with the keyboard', async ({ page }) => {
+      await page.goto(new URL('/browser-buttons/two', expoStart.url).href);
+      await expect(page.locator('body')).toContainText('Unmatched Route');
+
+      const goBack = page.getByRole('button', { name: 'Go back' });
+      await goBack.focus();
+
+      // The button has a single tab stop, and Shift+Tab proves it is in the tab order.
+      await page.keyboard.press('Tab');
+      expect(await goBack.evaluate((element) => element.contains(document.activeElement))).toBe(
+        false
+      );
+      await page.keyboard.press('Shift+Tab');
+      await expect(goBack).toBeFocused();
+
+      // This app has no stack, so "Go back" replaces the route with `/`.
+      await page.keyboard.press('Enter');
+      await expect(page).toHaveURL(new URL('/', expoStart.url).href);
     });
   });
 });

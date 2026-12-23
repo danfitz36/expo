@@ -70,43 +70,54 @@ describe('checkBrowserRequestAsync', () => {
   const createConstructUrl = () =>
     jest.fn(({ scheme, hostname }) => `${scheme}://${hostname ?? 'localhost'}:8080`);
 
-  it('injects an SVG favicon link into the dev HTML when `web.favicon` is an SVG', async () => {
-    // Browsers auto-discover `/favicon.ico` but not `/favicon.svg`, so without this tag the
-    // dev server renders no favicon at all for an SVG-configured project.
-    jest.mocked(getPlatformBundlers).mockReturnValueOnce({
-      web: 'metro',
-      ios: 'metro',
-      android: 'metro',
-      tvos: 'metro',
-      macos: 'metro',
-    });
+  it.each(['static', 'server'] as const)(
+    'serves the browser template for non-Router apps with %s output',
+    async (output) => {
+      jest.mocked(getConfig).mockReturnValueOnce({
+        pkg: {},
+        exp: {
+          name: 'test',
+          slug: 'test',
+          platforms: ['web'],
+          web: { bundler: 'metro', output },
+        },
+      } as ReturnType<typeof getConfig>);
+      const middleware = new MockManifestMiddleware('/', {
+        constructUrl: createConstructUrl(),
+        mode: 'development',
+      });
+      const res = new MockServerResponse();
+      const body = new Response(res.toWeb());
+      const next = jest.fn();
 
+      await middleware.checkBrowserRequestAsync(asReq({ url: '/', headers: {} }), asRes(res), next);
+
+      expect(next).not.toHaveBeenCalled();
+      expect(await body.text()).toBe('<html />');
+    }
+  );
+
+  it('links an SVG `web.favicon` in the HTML', async () => {
     jest.mocked(getConfig).mockReturnValueOnce({
       pkg: {},
       exp: {
-        sdkVersion: '45.0.0',
         name: 'my-app',
         slug: 'my-app',
-        platforms: ['ios', 'android', 'web'],
-        web: { favicon: './assets/favicon.svg' },
+        platforms: ['web'],
+        web: { bundler: 'metro', favicon: './assets/favicon.svg' },
       },
     } as any);
-
     const middleware = new MockManifestMiddleware('/', {
       constructUrl: createConstructUrl(),
       mode: 'development',
     });
 
     const req = asReq({ url: 'http://localhost:8080/', headers: {} });
-    const res = new MockServerResponse();
-
-    expect(await middleware.checkBrowserRequestAsync(req, asRes(res), () => {})).toBe(true);
+    await middleware.checkBrowserRequestAsync(req, asRes(new MockServerResponse()), () => {});
 
     expect(createTemplateHtmlFromExpoConfigAsync).toHaveBeenCalledWith(
       '/',
-      expect.objectContaining({
-        extraHead: '<link rel="icon" type="image/svg+xml" href="/favicon.svg"/>',
-      })
+      expect.objectContaining({ extraHead: '<link rel="icon" href="/favicon.svg"/>' })
     );
   });
 
@@ -440,6 +451,37 @@ describe('_resolveProjectSettingsAsync', () => {
 
     // Limit this to a single call since it can get expensive.
     expect(getConfig).toHaveBeenCalledTimes(1);
+  });
+  it(`returns absolute asset URLs relative to the server root for Webpack dev servers`, async () => {
+    const middleware = new MockManifestMiddleware('/', {
+      isNativeWebpack: true,
+      constructUrl: jest.fn(() => 'http://fake.mock:8081'),
+      mode: 'development',
+    });
+
+    jest.mocked(resolveManifestAssets).mockClear();
+    middleware._getBundleUrl = jest.fn(
+      () => 'http://fake.mock:8081/node_modules/expo/AppEntry.bundle?platform=ios&dev=true'
+    );
+
+    await middleware._resolveProjectSettingsAsync({
+      hostname: 'localhost',
+      platform: 'ios',
+    } as any);
+
+    const resolver = jest.mocked(resolveManifestAssets).mock.calls?.[0]?.[1].resolver;
+    await expect(resolver?.('assets/icon.png')).resolves.toBe(
+      'http://fake.mock:8081/assets/icon.png'
+    );
+    await expect(resolver?.('./assets/icon.png')).resolves.toBe(
+      'http://fake.mock:8081/assets/icon.png'
+    );
+    await expect(resolver?.('assets\\icon.png')).resolves.toBe(
+      'http://fake.mock:8081/assets/icon.png'
+    );
+    await expect(resolver?.('./nested/../assets/icon.png')).resolves.toBe(
+      'http://fake.mock:8081/assets/icon.png'
+    );
   });
 });
 

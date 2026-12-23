@@ -28,8 +28,10 @@ import host.exp.exponent.di.NativeModuleDepsProvider
 import host.exp.exponent.exceptions.ManifestException
 import host.exp.exponent.kernel.ExperienceKey
 import host.exp.exponent.kernel.ExpoViewKernel
+import host.exp.exponent.kernel.ExponentUrls
 import host.exp.exponent.kernel.Kernel
 import host.exp.exponent.kernel.KernelConfig
+import host.exp.exponent.services.SessionRepository
 import host.exp.exponent.storage.ExponentSharedPreferences
 import host.exp.exponent.utils.HermesBundleUtils
 import kotlinx.coroutines.CoroutineScope
@@ -68,6 +70,9 @@ class ExpoUpdatesAppLoader @JvmOverloads constructor(
 ) {
   @Inject
   lateinit var exponentSharedPreferences: ExponentSharedPreferences
+
+  @Inject
+  lateinit var sessionRepository: SessionRepository
 
   @Inject
   lateinit var database: UpdatesDatabase
@@ -249,7 +254,9 @@ class ExpoUpdatesAppLoader @JvmOverloads constructor(
             return
           }
           setShouldShowAppLoaderStatus(update.manifest)
-          callback.onOptimisticManifest(update.manifest)
+          callback.onOptimisticManifest(
+            Manifest.fromManifestJson(ExponentUrls.resolveManifestIconUrl(update.manifest.getRawJson(), manifestUrl))
+          )
           status = AppLoaderStatus.DOWNLOADING_NEW_UPDATE
         }
 
@@ -261,7 +268,9 @@ class ExpoUpdatesAppLoader @JvmOverloads constructor(
           this@ExpoUpdatesAppLoader.launcher = launcher
           this@ExpoUpdatesAppLoader.isUpToDate = isUpToDate
           try {
-            val manifestJson = processManifestJson(launcher.launchedUpdate!!.manifest)
+            val manifestJson = processManifestJson(
+              ExponentUrls.resolveManifestIconUrl(launcher.launchedUpdate!!.manifest, manifestUrl)
+            )
             val manifest = Manifest.fromManifestJson(manifestJson)
             callback.onManifestCompleted(manifest)
 
@@ -333,17 +342,19 @@ class ExpoUpdatesAppLoader @JvmOverloads constructor(
     shouldShowAppLoaderStatus = !manifest.isDevelopmentSilentLaunch()
   }
 
+  private fun requestHeaders(manifestUrl: Uri): Map<String, String?> =
+    requestHeaders(manifestUrl, ExpoViewKernel.instance.versionName)
+
   // XDL expects the full "exponent-" header names
-  private fun requestHeaders(manifestUrl: Uri): Map<String, String?> {
+  internal fun requestHeaders(manifestUrl: Uri, versionName: String?): Map<String, String?> {
     val headers = mutableMapOf<String, String>()
     headers["Expo-Updates-Environment"] = clientEnvironment
     headers["Expo-Client-Environment"] = clientEnvironment
     headers.putAll(getForwardedHeaders(manifestUrl))
-    val versionName = ExpoViewKernel.instance.versionName
     if (versionName != null) {
       headers["Exponent-Version"] = versionName
     }
-    val sessionSecret = exponentSharedPreferences.sessionSecret
+    val sessionSecret = sessionRepository.getActiveSessionSecret()
     if (sessionSecret != null) {
       headers["Expo-Session"] = sessionSecret
     }

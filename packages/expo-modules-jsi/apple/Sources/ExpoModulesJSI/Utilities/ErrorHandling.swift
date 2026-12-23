@@ -3,8 +3,8 @@ internal import jsi
 
 /// Gets the recently thrown `expo.CppError` that was not handled by Swift yet.
 private func getCurrentCppError() -> expo.CppError? {
-  if let current = expo.CppError.getCurrent() {
-    return current.move()
+  if expo.CppError.hasCurrent() {
+    return expo.CppError.takeCurrent()
   }
   return nil
 }
@@ -17,6 +17,22 @@ internal func capturingCppErrors<R: ~Copyable>(_ block: () throws -> R) throws -
     throw cppError
   }
   return result
+}
+
+/// Drops the error that a C++ helper stored when it returned `false`, so that it doesn't reach a later
+/// call on this thread.
+@inline(__always)
+internal func discardCppError() {
+  _ = getCurrentCppError()
+}
+
+/// Throws the error that a C++ helper stored when it returned `false`.
+@inline(__always)
+internal func throwCppErrorUnlessSucceeded(_ succeeded: Bool) throws {
+  // A call that succeeded reads no thread-local storage.
+  if !succeeded, let cppError = getCurrentCppError() {
+    throw cppError
+  }
 }
 
 /// Runs a Swift trampoline body called from a C++ host callback and forwards any thrown error

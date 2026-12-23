@@ -34,7 +34,7 @@ export interface ExpoConfigOptions {
   isReactCompilerEnabled: boolean;
   isModernEngine: boolean;
   baseUrl: string;
-  bundler: 'metro' | 'webpack' | null;
+  bundler: 'metro' | 'webpack' | 'jest' | null;
   inlineEnvironmentVariables?: boolean;
   lazyDecorators: LazyDecoratorsOptions;
   reanimated: boolean | undefined;
@@ -101,7 +101,7 @@ module.exports = function (api: ConfigAPI, options: ExpoConfigOptions) {
     // Process `loader()` functions for client, loader and server bundles (excluding RSC)
     // - Client bundles: Remove loader exports, they run on server only
     // - Server bundles: Keep loader exports (needed for SSG)
-    // - Loader-only bundles: Keep only loader exports, remove everything else
+    // - Loader-only bundles: Keep only loader exports and the code they use
     if (!options.isReactServer) {
       plugins.push(serverDataLoadersPlugin);
     }
@@ -307,7 +307,7 @@ function getInlinesFromOptions(
   // `EXPO_PUBLIC_USE_RN_FETCH` isn't inlined in `node_modules`
   // https://github.com/expo/expo/issues/46982
   // TODO(@kitten): Handle it in `getInlineEnvVarsEnabled` during the env var refactor.
-  if (options.isNodeModule && process.env.EXPO_PUBLIC_USE_RN_FETCH != null) {
+  if (options.isNodeModule) {
     inlines['process.env.EXPO_PUBLIC_USE_RN_FETCH'] = process.env.EXPO_PUBLIC_USE_RN_FETCH;
   }
 

@@ -1,25 +1,14 @@
-import { parse } from 'url';
-
-import { getFaviconFromExpoConfigAsync, isSvgPath } from '../../../export/favicon';
+import { getFaviconFromExpoConfigAsync } from '../../../export/favicon';
 import { ExpoMiddleware } from './ExpoMiddleware';
 import { event } from './events';
 import type { ServerNext, ServerRequest, ServerResponse } from './server.types';
 
 /**
- * Middleware for generating a favicon for the current project if one doesn't already exist.
- * Handles both `/favicon.ico` (the historic default) and `/favicon.svg`, picking the response
- * format based on the configured source in `web.favicon`:
+ * Middleware for serving `web.favicon` as `/favicon.svg` when it is an SVG, or as a generated
+ * `/favicon.ico` otherwise.
  *
- *  - `web.favicon: './path/to/icon.png'` (or other raster) → serves `/favicon.ico` rasterized.
- *  - `web.favicon: './path/to/icon.svg'`                    → serves `/favicon.svg` raw.
- *
- * Requests for a format that doesn't match the configured source fall through to the static
- * middleware, so a user with `web.favicon` set to a PNG can still ship a hand-crafted
- * `favicon.svg` in their public folder (and vice versa).
- *
- * Test with:
- *   curl -v http://localhost:8081/favicon.ico
- *   curl -v http://localhost:8081/favicon.svg
+ * Test by making a get request with:
+ * curl -v http://localhost:8081/favicon.ico
  */
 export class FaviconMiddleware extends ExpoMiddleware {
   constructor(protected projectRoot: string) {
@@ -35,23 +24,9 @@ export class FaviconMiddleware extends ExpoMiddleware {
       return next();
     }
 
-    // Match on the pathname, not the raw URL: `shouldHandleRequest` dispatches on the
-    // query-stripped pathname, so `/favicon.svg?v=2` reaches this handler and would
-    // otherwise be misread as a `.ico` request.
-    const pathname = parse(req.url ?? '').pathname ?? '';
-    const requestedKind: 'svg' | 'ico' = isSvgPath(pathname) ? 'svg' : 'ico';
-
+    let favicon: Awaited<ReturnType<typeof getFaviconFromExpoConfigAsync>>;
     try {
-      const data = await getFaviconFromExpoConfigAsync(this.projectRoot, { force: true });
-      if (!data) {
-        return next();
-      }
-      const configuredKind: 'svg' | 'ico' = isSvgPath(data.path) ? 'svg' : 'ico';
-      if (configuredKind !== requestedKind) {
-        return next();
-      }
-      res.setHeader('Content-Type', configuredKind === 'svg' ? 'image/svg+xml' : 'image/x-icon');
-      res.end(data.source);
+      favicon = await getFaviconFromExpoConfigAsync(this.projectRoot, { force: true });
     } catch (error: any) {
       // Pass through on ENOENT errors
       event('favicon:generate_failed', { error: event.error(error as Error) });
@@ -60,5 +35,13 @@ export class FaviconMiddleware extends ExpoMiddleware {
       }
       return next(error);
     }
+    if (!favicon || URL.parse(req.url!, 'file:')?.pathname !== `/${favicon.path}`) {
+      return next();
+    }
+    res.setHeader(
+      'Content-Type',
+      favicon.path === 'favicon.svg' ? 'image/svg+xml' : 'image/x-icon'
+    );
+    res.end(favicon.source);
   }
 }

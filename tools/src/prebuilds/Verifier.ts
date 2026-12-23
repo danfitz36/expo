@@ -11,7 +11,8 @@ import type { SPMPackageSource } from './ExternalPackage';
 import { Frameworks } from './Frameworks';
 import { getPackageLocalBuildPath, usesPackageLocalBuildPath } from './PackageLocalBuild';
 import { BuildFlavor } from './Prebuilder.types';
-import { SPMProduct } from './SPMConfig.types';
+import { SPMConfig, SPMProduct } from './SPMConfig.types';
+import { swiftPMPackageName } from './SPMIdentifier';
 import { verifyNoTestOnlyImports } from './SwiftInterfaceChecks';
 import { AsyncSpinner, createAsyncSpinner } from './Utils';
 import type {
@@ -245,7 +246,7 @@ export const FrameworkVerifier = {
         let allBundlesFound = true;
 
         for (const target of targetsWithResources) {
-          const bundleName = `${pkg.packageName}_${target.name}.bundle`;
+          const bundleName = `${swiftPMPackageName(pkg.packageName)}_${target.name}.bundle`;
 
           const missingSlices: string[] = [];
           const foundSlices: string[] = [];
@@ -435,18 +436,21 @@ const getSwiftFrontendPath = async (): Promise<string | null> => {
   }
 };
 
+const sdkPathsByName = new Map<string, Promise<string | null>>();
+
 /**
  * Gets the SDK path for a given SDK name
  */
-const getSdkPath = async (sdkName: string): Promise<string | null> => {
-  try {
-    const result = await spawnAsync('xcrun', ['--sdk', sdkName, '--show-sdk-path'], {
-      stdio: 'pipe',
-    });
-    return result.stdout.trim() || null;
-  } catch {
-    return null;
+const getSdkPath = (sdkName: string): Promise<string | null> => {
+  let sdkPath = sdkPathsByName.get(sdkName);
+  if (!sdkPath) {
+    sdkPath = spawnAsync('xcrun', ['--sdk', sdkName, '--show-sdk-path'], { stdio: 'pipe' }).then(
+      (result) => result.stdout.trim() || null,
+      () => null
+    );
+    sdkPathsByName.set(sdkName, sdkPath);
   }
+  return sdkPath;
 };
 
 /**
@@ -1027,7 +1031,8 @@ const hasSwiftCode = (frameworkPath: string): boolean => {
  */
 const verifySwiftInterfaceTypecheck = async (
   slice: XCFrameworkSlice,
-  dependencyXcframeworkPaths: string[] = []
+  dependencyXcframeworkPaths: string[],
+  internalTargetNames: ReadonlySet<string>
 ): Promise<XCFrameworkVerificationResult> => {
   // First check if this framework contains Swift code at all
   if (!hasSwiftCode(slice.frameworkPath)) {
@@ -1050,6 +1055,7 @@ const verifySwiftInterfaceTypecheck = async (
   // Modules declared by sibling xcframeworks (external dependencies). Treat
   // them as known so @_exported imports of those modules don't false-positive.
   const dependencyModules = collectModulesFromXcframeworks(dependencyXcframeworkPaths);
+  const sdkPath = slice.sdkName ? await getSdkPath(slice.sdkName) : null;
 
   // Check that each swiftinterface file exists and is non-empty
   const issues: string[] = [];
@@ -1065,7 +1071,9 @@ const verifySwiftInterfaceTypecheck = async (
       const importIssues = await verifySwiftInterfaceImports(
         iface,
         slice.frameworkPath,
-        dependencyModules
+        dependencyModules,
+        sdkPath,
+        internalTargetNames
       );
       issues.push(...importIssues);
     } catch (err) {
@@ -1114,6 +1122,108 @@ const collectModulesFromXcframeworks = (xcframeworkPaths: string[]): Set<string>
 };
 
 /**
+ * Suffixes naming the kind of an internal SPM target. They are build-time module names: nothing
+ * outside the build can import them. The match is deliberately not narrowed further; the cases
+ * that keeps working, and the ones it must not start rejecting, are pinned in Verifier.test.ts.
+ */
+const INTERNAL_TARGET_SUFFIXES = [
+  '_common_cpp',
+  '_ios_objc',
+  '_codegen_components',
+  '_codegen_modules',
+  '_cpp',
+];
+
+/**
+ * Matches an identifier qualifying a type, in the `Module.Type` form and in the `Module::Type`
+ * module selector Swift 6.4 prints. Only qualified positions count, so prose and C++ namespaces
+ * in doc comments are left alone.
+ */
+const QUALIFIED_MODULE_REFERENCE_REGEX = /\b(\w+)(::|\.)(?=\w)/g;
+
+/**
+ * Names the internal targets of a package: the C, C++ and ObjC targets of all its products, except
+ * one that has a product's name and so is that product module. Every product counts, because one
+ * product's interface can name a sibling's internal target. Internal modules only exist while the
+ * package builds. Swift targets and binary frameworks are modules consumers import.
+ */
+export const getInternalTargetNames = (spmConfig: SPMConfig): Set<string> => {
+  const productNames = new Set(spmConfig.products.map((product) => product.name));
+  return new Set(
+    spmConfig.products
+      .flatMap((product) => product.targets)
+      .filter((target) => target.type === 'objc' || target.type === 'cpp')
+      .map((target) => target.name)
+      .filter((name) => !productNames.has(name))
+  );
+};
+
+/**
+ * The names from spm.config.json are exact, but only for the package being verified. The name
+ * rules still catch another package's internal target, named either after its kind
+ * (`ExpoModulesCore_common_cpp`) or after its product (`ExpoSQLite_c`, `RNReanimated_view`).
+ */
+const isInternalTargetModule = (
+  module: string,
+  frameworkName: string,
+  internalTargetNames: ReadonlySet<string>
+): boolean =>
+  internalTargetNames.has(module) ||
+  INTERNAL_TARGET_SUFFIXES.some((suffix) => module.endsWith(suffix)) ||
+  // Without the length guard an empty framework name degrades the prefix to `_`, which matches
+  // `_Concurrency` and every other compiler-internal module in every interface at once.
+  (frameworkName.length > 0 && module.startsWith(`${frameworkName}_`));
+
+/** A module-qualified reference to an internal SPM target, found in a `.swiftinterface`. */
+export interface InternalTargetModuleReference {
+  /** The internal target module still named by the interface. */
+  module: string;
+  /** How many times it qualifies a type. */
+  count: number;
+  /** Separators it was qualified with, in order of first appearance. */
+  separators: string[];
+}
+
+/**
+ * Finds the internal SPM targets a `.swiftinterface` still names in a qualified position, one
+ * entry per module. Imports of such a module are caught separately; a qualified reference is the
+ * harder case, because the interface's imports stay legal while it fails in every consumer.
+ *
+ * @param content Contents of the .swiftinterface file
+ * @param frameworkName Name of the framework being verified; its own internal targets are prefixed with it
+ * @param internalTargetNames Internal targets of the package, from {@link getInternalTargetNames}
+ */
+export function findInternalTargetModuleReferences(
+  content: string,
+  frameworkName: string,
+  internalTargetNames: ReadonlySet<string> = new Set()
+): InternalTargetModuleReference[] {
+  const references = new Map<string, InternalTargetModuleReference>();
+
+  for (const [, module, separator] of content.matchAll(QUALIFIED_MODULE_REFERENCE_REGEX)) {
+    if (!isInternalTargetModule(module, frameworkName, internalTargetNames)) {
+      continue;
+    }
+
+    const reference = references.get(module) ?? { module, count: 0, separators: [] };
+    reference.count += 1;
+    if (!reference.separators.includes(separator)) {
+      reference.separators.push(separator);
+    }
+    references.set(module, reference);
+  }
+
+  return [...references.values()];
+}
+
+/**
+ * Whether the SDK ships `moduleName` as a framework. Cross-import overlays (`_A_B`, which Swift
+ * loads when a module imports both `A` and `B`) ship as frameworks too.
+ */
+const isDeclaredBySdk = (moduleName: string, sdkPath: string): boolean =>
+  fs.existsSync(path.join(sdkPath, 'System', 'Library', 'Frameworks', `${moduleName}.framework`));
+
+/**
  * Verifies that imports in a swiftinterface file are valid.
  * Checks that:
  * 1. Imported modules are either well-known system/SDK modules or defined in the framework's modulemap
@@ -1122,12 +1232,16 @@ const collectModulesFromXcframeworks = (xcframeworkPaths: string[]): Set<string>
  * @param swiftInterfacePath Path to the .swiftinterface file
  * @param frameworkPath Path to the framework containing the swiftinterface
  * @param dependencyModules Modules declared by sibling xcframeworks; treated as defined
+ * @param sdkPath SDK of the slice; frameworks it ships are treated as system modules
+ * @param internalTargetNames Internal targets of the package, from {@link getInternalTargetNames}
  * @returns Array of issue descriptions (empty if all imports are valid)
  */
-const verifySwiftInterfaceImports = async (
+export const verifySwiftInterfaceImports = async (
   swiftInterfacePath: string,
   frameworkPath: string,
-  dependencyModules: Set<string> = new Set()
+  dependencyModules: Set<string> = new Set(),
+  sdkPath: string | null = null,
+  internalTargetNames: ReadonlySet<string> = new Set()
 ): Promise<string[]> => {
   const issues: string[] = [];
   const content = fs.readFileSync(swiftInterfacePath, 'utf8');
@@ -1272,17 +1386,6 @@ const verifySwiftInterfaceImports = async (
     'FBReactNativeSpec',
   ]);
 
-  // Pattern to detect internal SPM target names that should have been rewritten
-  // to product module names during post-processing.
-  // These suffixes indicate internal build-time target names, not real module names.
-  const internalTargetSuffixes = [
-    '_common_cpp',
-    '_ios_objc',
-    '_codegen_components',
-    '_codegen_modules',
-    '_cpp',
-  ];
-
   // Find all import statements
   const importPattern = /^(?:@_exported\s+)?import\s+(\w+)\s*$/gm;
   let match;
@@ -1293,10 +1396,10 @@ const verifySwiftInterfaceImports = async (
 
     // Check for internal SPM target names that should have been rewritten
     // during post-processing. Their presence indicates post-processing failed.
-    const hasInternalSuffix = internalTargetSuffixes.some((suffix) =>
-      importedModule.endsWith(suffix)
-    );
-    if (hasInternalSuffix) {
+    const isInternalTarget =
+      internalTargetNames.has(importedModule) ||
+      INTERNAL_TARGET_SUFFIXES.some((suffix) => importedModule.endsWith(suffix));
+    if (isInternalTarget) {
       issues.push(
         `${interfaceFileName}: import of internal SPM target '${importedModule}' - ` +
           `this looks like an internal build target name that should have been rewritten ` +
@@ -1306,7 +1409,9 @@ const verifySwiftInterfaceImports = async (
     }
 
     // Check if the import is valid
-    const isSystemModule = systemModules.has(importedModule);
+    const isSystemModule =
+      systemModules.has(importedModule) ||
+      (sdkPath !== null && isDeclaredBySdk(importedModule, sdkPath));
     const isDefinedInModuleMap = definedModules.has(importedModule);
     const isSameFramework = importedModule === frameworkName;
 
@@ -1329,6 +1434,26 @@ const verifySwiftInterfaceImports = async (
         // (External dependencies should be handled at a higher level)
       }
     }
+  }
+
+  for (const { module, count, separators } of findInternalTargetModuleReferences(
+    content,
+    frameworkName,
+    internalTargetNames
+  )) {
+    const occurrences = count === 1 ? '1 reference' : `${count} references`;
+    const separatorList = separators.map((separator) => `'${separator}'`).join(' and ');
+    const separatorLabel = separators.length === 1 ? 'separator' : 'separators';
+    issues.push(
+      `${interfaceFileName}: ${occurrences} to '${module}' qualified with the ${separatorList} ` +
+        `${separatorLabel}, and that is an internal SPM build target, not a module anyone can ` +
+        `import. Every build that imports ${frameworkName} fails with "is not imported through ` +
+        `module '${module}'". Either the reference form is one that ` +
+        `rewriteInternalTargetModuleReferences in tools/src/prebuilds/Frameworks.ts does not match ` +
+        `yet, or '${module}' belongs to another package, whose spm.config.json this build never ` +
+        `sees - in that case rebuild that package so the type is exposed through its product ` +
+        `module, then rebuild this one`
+    );
   }
 
   return issues;
@@ -1376,7 +1501,8 @@ const verifyAsync = async (
     slices,
     xcframeworkPath,
     options,
-    dependencyXcframeworkPaths
+    dependencyXcframeworkPaths,
+    getInternalTargetNames(pkg.getSwiftPMConfiguration())
   );
 
   // Determine overall success
@@ -1465,8 +1591,9 @@ const verifyAllSlices = async (
   pkg: SPMPackageSource,
   slices: XCFrameworkSlice[],
   xcframeworkPath: string,
-  options?: XCFrameworkVerifyOptions,
-  dependencyXcframeworkPaths: string[] = []
+  options: XCFrameworkVerifyOptions | undefined,
+  dependencyXcframeworkPaths: string[],
+  internalTargetNames: ReadonlySet<string>
 ): Promise<XCFrameworkSliceVerificationReport[]> => {
   const reports: XCFrameworkSliceVerificationReport[] = [];
 
@@ -1478,7 +1605,8 @@ const verifyAllSlices = async (
       xcframeworkPath,
       spinner,
       options,
-      dependencyXcframeworkPaths
+      dependencyXcframeworkPaths,
+      internalTargetNames
     );
     reports.push(report);
 
@@ -1521,8 +1649,9 @@ const verifySlice = async (
   slice: XCFrameworkSlice,
   xcframeworkPath: string,
   spinner: AsyncSpinner,
-  options?: XCFrameworkVerifyOptions,
-  dependencyXcframeworkPaths: string[] = []
+  options: XCFrameworkVerifyOptions | undefined,
+  dependencyXcframeworkPaths: string[],
+  internalTargetNames: ReadonlySet<string>
 ): Promise<XCFrameworkSliceVerificationReport> => {
   // Detect if this is an ObjC-only framework (no Swift modules)
   const isObjCOnly = !hasSwiftCode(slice.frameworkPath);
@@ -1569,7 +1698,8 @@ const verifySlice = async (
     spinner.info('Verifying Swift interface typecheck...');
     swiftInterfaceTypecheck = await verifySwiftInterfaceTypecheck(
       slice,
-      dependencyXcframeworkPaths
+      dependencyXcframeworkPaths,
+      internalTargetNames
     );
   }
 

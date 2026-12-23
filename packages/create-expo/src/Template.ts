@@ -4,9 +4,9 @@ import JsonFile from '@expo/json-file';
 import * as PackageManager from '@expo/package-manager';
 import chalk from 'chalk';
 import fs from 'fs';
-import { glob } from 'glob';
 import ora from 'ora';
 import path from 'path';
+import { glob } from 'tinyglobby';
 
 import { consumeMonorepoConfigAsync } from './createExpoConfig';
 import { sanitizedName } from './createFileTransform';
@@ -126,8 +126,8 @@ export function resolvePackageModuleId(moduleId: string) {
  */
 export async function extractAndPrepareTemplateAppAsync(
   projectRoot: string,
-  { npmPackage }: { npmPackage?: string | null }
-): Promise<string> {
+  { npmPackage, cocoapods }: { npmPackage?: string | null; cocoapods?: boolean }
+): Promise<{ useCocoaPods: boolean }> {
   const projectName = path.basename(projectRoot);
 
   debug(`Extracting template app (pkg: ${npmPackage}, projectName: ${projectName})`);
@@ -163,17 +163,71 @@ export async function extractAndPrepareTemplateAppAsync(
     throw error;
   }
 
-  await sanitizeTemplateAsync(projectRoot);
+  return await sanitizeTemplateAsync(projectRoot, { cocoapods });
+}
 
-  return projectRoot;
+// Keep in sync with packages/@expo/config-plugins/src/utils/XML.ts.
+// Kept separate to avoid a runtime dependency on @expo/config-plugins.
+function escapeAndroidString(value: string): string {
+  let result = '';
+  let needsQuotes = false;
+
+  for (let index = 0; index < value.length; index++) {
+    const character = value.charAt(index);
+    switch (character) {
+      case '\0':
+        break;
+      case '"':
+      case "'":
+      case '@':
+      case '?':
+      case '\\':
+        result += '\\' + character;
+        break;
+      case '\n':
+        result += '\\n';
+        break;
+      case '\t':
+        result += '\\t';
+        break;
+      default: {
+        const code = value.charCodeAt(index);
+        if (code < 0x20 || code === 0xfffe || code === 0xffff) {
+          result += '\\u' + code.toString(16).padStart(4, '0');
+        } else {
+          result += character;
+          if (character === ' ' && result.charAt(result.length - 2) === ' ') {
+            needsQuotes = true;
+          }
+        }
+        break;
+      }
+    }
+  }
+
+  if (
+    result.length === 0 ||
+    result.charAt(0).trim() === '' ||
+    result.charAt(result.length - 1).trim() === ''
+  ) {
+    needsQuotes = true;
+  }
+  return needsQuotes ? '"' + result + '"' : result;
+}
+
+function escapeAndroidResourceValue(original: string): string {
+  return escapeAndroidString(original)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
 }
 
 function escapeXMLCharacters(original: string): string {
-  const noAmps = original.replace('&', '&amp;');
-  const noLt = noAmps.replace('<', '&lt;');
-  const noGt = noLt.replace('>', '&gt;');
-  const noApos = noGt.replace('"', '\\"');
-  return noApos.replace("'", "\\'");
+  const noAmps = original.replace(/&/g, '&amp;');
+  const noLt = noAmps.replace(/</g, '&lt;');
+  const noGt = noLt.replace(/>/g, '&gt;');
+  const noQuots = noGt.replace(/"/g, '&quot;');
+  return noQuots.replace(/'/g, '&apos;');
 }
 
 /**
@@ -202,7 +256,7 @@ function escapeXMLCharacters(original: string): string {
  * `getTemplateFilesToRenameAsync()`.
  *
  * The file patterns are formatted as glob expressions to be interpreted by
- * [glob](https://github.com/isaacs/node-glob). Comments are supported with
+ * [tinyglobby](https://github.com/SuperchupuDev/tinyglobby). Comments are supported with
  * the `#` symbol, both in the plain-text file and string array formats.
  * Whitespace is trimmed and whitespace-only lines are ignored.
  *
@@ -261,18 +315,33 @@ export async function getTemplateFilesToRenameAsync({
     .map((line) => line.split(/(?<!\\)#/, 2)[0]?.trim() ?? '')
     .filter((line) => line !== '');
 
-  return await glob(config, {
-    cwd,
-    // `true` is consistent with .gitignore. Allows `*.xml` to match .xml files
-    // in all subdirs.
-    matchBase: true,
-    dot: true,
-    // Prevent climbing out of the template directory in case a template
-    // includes a symlink to an external directory.
-    follow: false,
-  });
+  return glob(
+    config.map((pattern) => {
+      const literalPattern = pattern.startsWith('!') ? `\\${pattern}` : pattern;
+      // NOTE(@kitten): tinyglobby has no matchBase option; bare patterns match in every directory.
+      return pattern.includes('/') ? literalPattern : `**/${literalPattern}`;
+    }),
+    {
+      cwd,
+      dot: true,
+      expandDirectories: false,
+      // NOTE(@kitten): Renaming must not modify files reached through template symlinks.
+      followSymbolicLinks: false,
+    }
+  );
 }
 
+/**
+ * Substitutes the template's placeholder app name inside the given files. Only file
+ * contents are rewritten, and only three tokens: `Hello App Display Name`, `HelloWorld`
+ * and `helloworld`.
+ *
+ * File and directory names are renamed separately during template extraction, from the
+ * same `sanitizedName` call.
+ *
+ * What this writes is final: unlike `expo prebuild`, `create-expo` runs no config mods
+ * that would rewrite `app_name` afterwards.
+ */
 export async function renameTemplateAppNameAsync({
   cwd,
   name,
@@ -307,15 +376,20 @@ export async function renameTemplateAppNameAsync({
 
       debug(`Renaming app name in file: ${absoluteFilePath}`);
 
-      const safeName = ['.xml', '.plist'].includes(path.extname(file))
-        ? escapeXMLCharacters(name)
-        : name;
+      const extension = path.extname(file);
+      // `.xml` files in the rename config are Android resources; `.plist` is generic XML.
+      const escapedDisplayName =
+        extension === '.xml'
+          ? escapeAndroidResourceValue(name)
+          : extension === '.plist'
+            ? escapeXMLCharacters(name)
+            : name;
 
       try {
         const replacement = contents
-          .replace(/Hello App Display Name/g, safeName)
-          .replace(/HelloWorld/g, sanitizedName(safeName))
-          .replace(/helloworld/g, sanitizedName(safeName.toLowerCase()));
+          .replace(/Hello App Display Name/g, () => escapedDisplayName)
+          .replace(/HelloWorld/g, sanitizedName(name))
+          .replace(/helloworld/g, sanitizedName(name).toLowerCase());
 
         if (replacement === contents) {
           return;
@@ -339,9 +413,28 @@ function templateHasNativeCode(root: string): boolean {
 }
 
 /**
- * Sanitize a template (or example) with expected `package.json` properties and files.
+ * Returns `false` when the project depends on a React Native version older than 0.88, which cannot
+ * set up Swift Package Manager. Versions that cannot be read here are left for `expo prebuild`.
  */
-export async function sanitizeTemplateAsync(projectRoot: string) {
+async function isSwiftPMSupportedAsync(projectRoot: string): Promise<boolean> {
+  const { dependencies } = await JsonFile.readAsync<{ dependencies?: Record<string, string> }>(
+    path.join(projectRoot, 'package.json')
+  );
+  const [, major, minor] = dependencies?.['react-native']?.match(/(\d+)\.(\d+)/) ?? [];
+  // Nightlies are versioned `0.0.0-<date>-<sha>`, so a minor of 0 is not an old release.
+  return !(Number(major) === 0 && Number(minor) >= 1 && Number(minor) < 88);
+}
+
+/**
+ * Sanitize a template (or example) with expected `package.json` properties and files. Sets
+ * `ios.useCocoaPods` to `false` by default for new projects on supported React Native versions, or
+ * `true` with `cocoapods`, when the React Native version cannot use Swift Package Manager, or when
+ * the template already sets it to `true`, and returns whether the project uses CocoaPods.
+ */
+export async function sanitizeTemplateAsync(
+  projectRoot: string,
+  { cocoapods = false }: { cocoapods?: boolean } = {}
+): Promise<{ useCocoaPods: boolean }> {
   const projectName = path.basename(projectRoot);
 
   debug(`Sanitizing template or example app (projectName: ${projectName})`);
@@ -365,15 +458,19 @@ export async function sanitizeTemplateAsync(projectRoot: string) {
     }
   }
 
-  const defaultConfig: ExpoConfig = {
-    name: projectName,
-    slug: projectName,
-  };
-
+  const forceCocoaPods = cocoapods || !(await isSwiftPMSupportedAsync(projectRoot));
   const appFile = new JsonFile(path.join(projectRoot, 'app.json'), {
     default: {},
   });
   const appContent = (await appFile.readAsync()) as ExpoConfig | Record<'expo', ExpoConfig>;
+  const existingIos = ('expo' in appContent ? appContent.expo : appContent).ios;
+  const useCocoaPods = forceCocoaPods || existingIos?.useCocoaPods === true;
+  const defaultConfig: ExpoConfig = {
+    name: projectName,
+    slug: projectName,
+    ios: { useCocoaPods },
+  };
+
   const appJson = deepMerge(
     appContent,
     'expo' in appContent ? { expo: defaultConfig } : defaultConfig
@@ -430,6 +527,9 @@ export async function sanitizeTemplateAsync(projectRoot: string) {
   }
 
   await packageFile.writeAsync(packageJson);
+
+  const { ios } = 'expo' in appJson ? appJson.expo : appJson;
+  return { useCocoaPods: ios?.useCocoaPods !== false };
 }
 
 export function validateName(name?: string): string | true {

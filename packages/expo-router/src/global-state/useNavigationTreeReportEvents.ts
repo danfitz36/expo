@@ -1,14 +1,20 @@
 'use client';
 
+import * as Linking from 'expo-linking';
 import * as React from 'react';
 
-import { unstable_navigationEvents } from '../navigationEvents';
+import { mark } from '../performance';
 import { useClientLayoutEffect } from '../react-navigation/core/useClientLayoutEffect';
 import type { NavigationAction } from '../react-navigation/routers';
+import { assertSafeExternalHref } from '../utils/url';
+import type { BrowserHistoryAdapter } from './browserHistory.types';
+import { internalNavigationEvents } from './internalNavigationEvents';
 import { GlobalRemovalEventEmitterRegistryContext } from './removalPrevention';
 import type { NavigationTreeReport } from './useNavigationTreeReducer';
 
 const warnedActions = new WeakSet<NavigationAction>();
+// React can replay the same operation with a new report event ID.
+const openedExternalUrlOperations = new WeakSet<object>();
 
 function warnUnhandledAction(action: NavigationAction) {
   if (process.env.NODE_ENV === 'production' || warnedActions.has(action)) {
@@ -52,7 +58,8 @@ function warnUnhandledAction(action: NavigationAction) {
 
 export function useNavigationTreeReportEvents(
   report: NavigationTreeReport | undefined,
-  consumeReportEvents: (eventIds: readonly number[]) => void
+  consumeReportEvents: (eventIds: readonly number[]) => void,
+  browserHistory: BrowserHistoryAdapter
 ) {
   const emitterRegistry = React.use(GlobalRemovalEventEmitterRegistryContext)!;
   const consumedIds = React.useRef(new Set<number>());
@@ -92,12 +99,41 @@ export function useNavigationTreeReportEvents(
             }
             break;
           case 'action-dispatched':
-            // TODO(@ubax): emit an event when the action is enqueued.
-            unstable_navigationEvents.emit('actionDispatched', {
+            // `mark` does not throw, so it runs first and a throwing listener cannot skip it.
+            mark('expo-router:action-dispatched', {
+              actionType: event.action.type,
+              actionId: event.actionId,
+            });
+            internalNavigationEvents.emit('actionDispatched', {
               actionType: event.action.type,
               payload: event.action.payload,
               state: event.state,
             });
+            break;
+          case 'browser-history':
+            browserHistory.apply(event);
+            break;
+          case 'route-preloaded':
+            internalNavigationEvents.emit('routePreloaded', {
+              routeKey: event.routeKey,
+              state: event.state,
+            });
+            break;
+          case 'open-external-url':
+            if (!openedExternalUrlOperations.has(event.identity)) {
+              openedExternalUrlOperations.add(event.identity);
+              try {
+                assertSafeExternalHref(event.href);
+              } catch (error) {
+                console.warn(error instanceof Error ? error.message : error);
+                break;
+              }
+              if (event.replace) {
+                browserHistory.apply({ op: 'replace-location', href: event.href });
+              } else {
+                Linking.openURL(event.href);
+              }
+            }
             break;
         }
       } catch (error) {
@@ -111,5 +147,5 @@ export function useNavigationTreeReportEvents(
     if (ids.length > 0) {
       consumeReportEvents(ids);
     }
-  }, [consumeReportEvents, emitterRegistry, report]);
+  }, [browserHistory, consumeReportEvents, emitterRegistry, report]);
 }

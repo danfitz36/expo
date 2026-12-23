@@ -87,7 +87,11 @@ object SVGVariables {
 
   private fun copyThroughFirst(chars: CharArray, start: Int, terminator: String, out: StringBuilder): Int {
     val found = indexOf(chars, terminator, start)
-    val end = if (found == -1) chars.size else found + terminator.length
+    val end = if (found == -1) {
+      chars.size
+    } else {
+      found + terminator.length
+    }
     out.append(chars, start, end - start)
     return end
   }
@@ -99,8 +103,18 @@ object SVGVariables {
     out: StringBuilder
   ): Int {
     val found = indexOfIgnoreCase(chars, "</style", start)
-    val end = if (found == -1) chars.size else found
-    out.append(substituteValue(chars, start, end, variables, Context.STYLE_BODY).text)
+    val end = if (found == -1) {
+      chars.size
+    } else {
+      found
+    }
+    // A CDATA-wrapped stylesheet is still CSS, but its entities are not decoded by the parser.
+    val context = if (indexOf(chars, "<![CDATA[", start) in start until end) {
+      Context.CDATA_STYLE_BODY
+    } else {
+      Context.STYLE_BODY
+    }
+    out.append(substituteValue(chars, start, end, variables, context).text)
     return end
   }
 
@@ -112,7 +126,9 @@ object SVGVariables {
     while (index < chars.size) {
       val char = chars[index]
       when {
-        quote != null -> if (char == quote) quote = null
+        quote != null -> if (char == quote) {
+          quote = null
+        }
         char == '"' || char == '\'' -> quote = char
         char == '>' -> return index + 1
       }
@@ -177,7 +193,11 @@ object SVGVariables {
     out.append(chars, start, prefixEnd - start)
     for (attribute in attributes) {
       // A `style` attribute is a CSS declaration list, with the same escaping needs as a `<style>` body.
-      val context = if (attribute.name.equals("style", ignoreCase = true)) Context.STYLE_BODY else Context.ATTRIBUTE
+      val context = if (attribute.name.equals("style", ignoreCase = true)) {
+        Context.STYLE_BODY
+      } else {
+        Context.ATTRIBUTE
+      }
       val value = substituteValue(chars, attribute.valueStart, attribute.valueEnd, variables, context)
       if (value.isEntirelyUnresolved) {
         continue
@@ -251,7 +271,14 @@ object SVGVariables {
     ATTRIBUTE,
 
     /** CSS text: a `<style>` element body or a `style` attribute. */
-    STYLE_BODY
+    STYLE_BODY,
+
+    /** CSS text inside a CDATA section, where the parser does not decode entities. */
+    CDATA_STYLE_BODY;
+
+    /** Whether a value here could close a CSS declaration or rule. */
+    val isCSS: Boolean
+      get() = this == STYLE_BODY || this == CDATA_STYLE_BODY
   }
 
   /**
@@ -265,8 +292,16 @@ object SVGVariables {
   private fun escape(value: String, context: Context): String? {
     // Inside CSS these could close the declaration or the rule and start another one. No legitimate
     // CSS value needs them.
-    if (context == Context.STYLE_BODY && value.any { it == '{' || it == '}' || it == ';' }) {
+    if (context.isCSS && value.any { it == '{' || it == '}' || it == ';' }) {
       return null
+    }
+    // A `var()` inside a value would survive into the document, where no renderer resolves it.
+    if (containsVariableReference(value)) {
+      return null
+    }
+    // A CDATA section is not parsed for entities, so escaping would write them out literally.
+    if (context == Context.CDATA_STYLE_BODY) {
+      return value
     }
     val escaped = StringBuilder(value.length)
     for (char in value) {
@@ -312,7 +347,12 @@ object SVGVariables {
     var substitutions = 0
 
     while (index < end) {
-      val closeParen = if (matches(chars, index, "var(")) matchingParen(chars, index + 3, end) else -1
+      // CSS function names are case-insensitive, so `VAR(` and `Var(` resolve like `var(`.
+      val closeParen = if (matchesIgnoringCase(chars, index, "var(")) {
+        matchingParen(chars, index + 3, end)
+      } else {
+        -1
+      }
       if (closeParen == -1) {
         out.append(chars[index])
         index += 1
@@ -351,7 +391,17 @@ object SVGVariables {
     depth: Int
   ): Resolution {
     val commaIndex = topLevelCommaIndex(chars, start, end)
-    val name = String(chars, start, (if (commaIndex == -1) end else commaIndex) - start).trim()
+    val name = String(
+      chars,
+      start,
+      (
+        if (commaIndex == -1) {
+          end
+        } else {
+          commaIndex
+        }
+        ) - start
+    ).trim()
 
     if (!name.startsWith("--")) {
       return Resolution.Verbatim
@@ -411,6 +461,30 @@ object SVGVariables {
   }
 
   // MARK: - Character helpers
+
+  /** Whether a value contains a `var()` of its own. Matched as the scanner does, so `harvard` is not. */
+  private fun containsVariableReference(value: String): Boolean {
+    val chars = value.toCharArray()
+    for (index in chars.indices) {
+      if (matchesIgnoringCase(chars, index, "var(")) {
+        return true
+      }
+    }
+    return false
+  }
+
+  /** Case-insensitive [matches], for the ASCII needles this file searches for. */
+  private fun matchesIgnoringCase(chars: CharArray, index: Int, needle: String): Boolean {
+    if (index + needle.length > chars.size) {
+      return false
+    }
+    for (offset in needle.indices) {
+      if (!chars[index + offset].equals(needle[offset], ignoreCase = true)) {
+        return false
+      }
+    }
+    return true
+  }
 
   private fun matches(chars: CharArray, index: Int, needle: String): Boolean {
     if (index + needle.length > chars.size) {

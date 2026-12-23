@@ -4,7 +4,6 @@ import { resolveRelativeEntryPoint } from '@expo/config/paths';
 import { createFaviconAsString } from '@expo/router-server/build/utils/html';
 import { respond } from 'expo-server/adapter/http';
 import { posix } from 'node:path';
-import { resolve } from 'url';
 
 import { getActorDisplayName, getUserAsync } from '../../../api/user/user';
 import { isEnableHermesManaged } from '../../../export/exportHermes';
@@ -12,9 +11,10 @@ import { getSvgFaviconHref } from '../../../export/favicon';
 import * as Log from '../../../log';
 import { env } from '../../../utils/env';
 import { toPosixPath } from '../../../utils/filePath';
+import type { ForwardedRequestInfo } from '../../../utils/net';
 import * as ProjectDevices from '../../project/devices';
 import type { UrlCreator } from '../UrlCreator';
-import { getRouterDirectoryModuleIdWithManifest } from '../metro/router';
+import { getRouterDirectoryModuleIdWithManifest, isExpoRouterApp } from '../metro/router';
 import type { PlatformBundlers } from '../platformBundlers';
 import { getPlatformBundlers } from '../platformBundlers';
 import { createTemplateHtmlFromExpoConfigAsync } from '../webTemplate';
@@ -27,7 +27,6 @@ import {
   createBundleUrlPathFromExpoConfig,
 } from './metroOptions';
 import { resolveGoogleServicesFile, resolveManifestAssets } from './resolveAssets';
-import type { ForwardedRequestInfo } from './resolveForwarded';
 import type { RuntimePlatform } from './resolvePlatform';
 import { parsePlatformHeader } from './resolvePlatform';
 import type { ServerNext, ServerRequest, ServerResponse } from './server.types';
@@ -310,7 +309,7 @@ export abstract class ManifestMiddleware<
           // without the `assets/` subpath redirect.
           return shouldUseRelativeManifestUrls
             ? toAssetUrlPath(assetPath)
-            : resolve(bundleUrl!.match(/^https?:\/\/.*?\//)![0], assetPath);
+            : bundleUrl!.match(/^https?:\/\/.*?\//)![0] + toAssetUrlPath(assetPath);
         }
         const assetUrlPath = 'assets/' + toAssetUrlPath(assetPath);
         return shouldUseRelativeManifestUrls
@@ -358,10 +357,6 @@ export abstract class ManifestMiddleware<
   getSingleHtmlTemplateAsync() {
     // Read from headers
     const bundleUrl = this.getWebBundleUrl();
-
-    // SVG favicons need an explicit `<link>` — unlike `/favicon.ico`, browsers don't
-    // auto-discover them, so without this the dev server would render no favicon at all
-    // for a project configured with one.
     const faviconHref = getSvgFaviconHref(this.projectRoot, this.initialProjectConfig.exp);
 
     return createTemplateHtmlFromExpoConfigAsync(this.projectRoot, {
@@ -383,7 +378,10 @@ export abstract class ManifestMiddleware<
       const platform = parsePlatformHeader(req);
       // On web, serve the public folder
       if (!platform || platform === 'web') {
-        if (['static', 'server'].includes(this.initialProjectConfig.exp.web?.output ?? '')) {
+        if (
+          isExpoRouterApp(this.initialProjectConfig.pkg) &&
+          ['static', 'server'].includes(this.initialProjectConfig.exp.web?.output ?? '')
+        ) {
           // Skip the spa-styled index.html when static generation is enabled.
           next();
           return true;

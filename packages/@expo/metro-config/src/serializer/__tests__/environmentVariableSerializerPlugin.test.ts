@@ -4,7 +4,6 @@ import {
   getEnvVarDevString,
   serverPreludeSerializerPlugin,
 } from '../environmentVariableSerializerPlugin';
-import { installPackedMap } from '../packedMap';
 
 describe(serverPreludeSerializerPlugin, () => {
   it('updates lineCount after modifying the server prelude', () => {
@@ -71,13 +70,8 @@ describe(environmentVariableSerializerPlugin, () => {
     const data = {
       code: '(function (global) {\n//\n})(globalThis);',
       lineCount: 3,
-      map: undefined,
+      map: { mappings: ';AACA;A', names: [] },
     };
-    installPackedMap(data, [
-      [2, 0, 1, 0],
-      [3, 0],
-    ]);
-    const previousPackedMap = (data as any).__packedMap;
     const prelude = {
       path: '\0polyfill:environment-variables',
       output: [{ type: 'js/script', data }],
@@ -92,9 +86,7 @@ describe(environmentVariableSerializerPlugin, () => {
 
     expect(data.code).toBe(getEnvVarDevString());
     expect(data.lineCount).toBe(1);
-    expect((data as any).__packedMap).not.toBe(previousPackedMap);
-    expect((data as any).__packedMap.count).toBe(0);
-    expect(data.map).toEqual([]);
+    expect(data.map).toEqual({ mappings: '', names: [] });
   });
 });
 
@@ -122,7 +114,7 @@ describe(getTransformEnvironment, () => {
 describe(getEnvVarDevString, () => {
   it(`always formats env var code in one line`, () => {
     expect(getEnvVarDevString({})).toMatchInlineSnapshot(
-      `"/* HMR env vars from Expo CLI (dev-only) */ process.env=Object.defineProperties(process.env, {});"`
+      `"/* HMR env vars from Expo CLI (dev-only) */ process.env=Object.defineProperties(process.env, {});Object.defineProperty(process.env, Symbol.for("expo.env.overrides"), { configurable: true, value: [] });"`
     );
   });
   it(`formats env vars with new line characters in them`, () => {
@@ -131,7 +123,7 @@ describe(getEnvVarDevString, () => {
         EXPO_PUBLIC_TEST: 'test\nvalue',
       })
     ).toMatchInlineSnapshot(
-      `"/* HMR env vars from Expo CLI (dev-only) */ process.env=Object.defineProperties(process.env, {"EXPO_PUBLIC_TEST": { enumerable: true, value: "test\\nvalue" }});"`
+      `"/* HMR env vars from Expo CLI (dev-only) */ process.env=Object.defineProperties(process.env, {"EXPO_PUBLIC_TEST": { enumerable: true, value: "test\\nvalue" }});Object.defineProperty(process.env, Symbol.for("expo.env.overrides"), { configurable: true, value: ["EXPO_PUBLIC_TEST"] });"`
     );
   });
   it(`formats multiple env vars`, () => {
@@ -141,7 +133,7 @@ describe(getEnvVarDevString, () => {
         EXPO_PUBLIC_B: 'b',
       })
     ).toMatchInlineSnapshot(
-      `"/* HMR env vars from Expo CLI (dev-only) */ process.env=Object.defineProperties(process.env, {"EXPO_PUBLIC_A": { enumerable: true, value: "a" },"EXPO_PUBLIC_B": { enumerable: true, value: "b" }});"`
+      `"/* HMR env vars from Expo CLI (dev-only) */ process.env=Object.defineProperties(process.env, {"EXPO_PUBLIC_A": { enumerable: true, value: "a" },"EXPO_PUBLIC_B": { enumerable: true, value: "b" }});Object.defineProperty(process.env, Symbol.for("expo.env.overrides"), { configurable: true, value: ["EXPO_PUBLIC_A","EXPO_PUBLIC_B"] });"`
     );
   });
 });
